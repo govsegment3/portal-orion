@@ -1,0 +1,19 @@
+'use strict';
+/* ===== 2. RBAC DEFINITIONS ===== */
+const ACTIONS=['access','view','create','edit','delete','assign','transfer','approve','export','configure'];
+const MODULES=[['dashboard','Dashboard','home','Workspace'],['inbox','Omnichannel inbox','inbox','Workspace'],['tasks','Tasks & follow-ups','task','Workspace'],['tickets','Tickets','ticket','Workspace'],['customers','Customers','user','Workspace'],['journey','Customer journey','path','Workspace'],['contacts','Contact management','book','Workspace'],['chat','Internal chat','chat','Workspace'],
+['monitoring','Real-time monitoring','eye','Supervision'],['qa','QA evaluation','star','Supervision'],['approvals','Request approval','check','Supervision'],['recordings','Screen recordings','screen','Supervision'],
+['reports','Reports & analytics','chart','Insight'],['interlog','Interaction log','list','Insight'],['ticketlog','Ticket log','clock','Insight'],['activity','My activity log','clock','Insight'],
+['users','Users','users','Administration'],['roles','Roles & permissions','key','Administration'],['departments','Departments & teams','grid','Administration'],['channels','Channel integration','plug','Administration'],['master','Master data','db','Administration'],['general','General settings','gear','Administration'],['service','Service settings','clock','Administration'],['settings','System configuration','gear','Administration'],['security','Security','shield','Administration'],['api','API configuration','code','Administration'],['sysmon','System monitoring','pulse','Administration'],['audit','Audit trail','list','Administration'],
+['conversation','Conversation content',null,null]];
+const MOD=Object.fromEntries(MODULES.map(m=>[m[0],{id:m[0],name:m[1],icon:m[2],group:m[3]}]));
+const P=(s)=>Object.fromEntries(s.trim().split(/\s+/).map(x=>{const[m,a]=x.split(':');return[m,a==='*'?[...ACTIONS]:a.split('').map(c=>({a:'access',v:'view',c:'create',e:'edit',d:'delete',s:'assign',t:'transfer',p:'approve',x:'export',g:'configure'}[c]))]}));
+const ROLE_SEED=[
+{id:'agent',name:'Agent',sys:true,desc:'Frontline customer service',perms:P('dashboard:av inbox:avcet conversation:vc tasks:avce tickets:avce customers:avce journey:av approvals:c chat:avc activity:av'),scope:{interactions:'own',tickets:'own',tasks:'own'},fields:{phone:'full',email:'full',address:'full'}},
+{id:'backroom',name:'Backroom',sys:true,desc:'Ticket management and escalation',perms:P('dashboard:av tasks:avce tickets:avcest customers:v approvals:c ticketlog:av activity:av'),scope:{interactions:'own',tickets:'dept',tasks:'own'},fields:{phone:'mask',email:'full',address:'full'}},
+{id:'supervisor',name:'Supervisor',sys:true,desc:'Operational management and quality control',perms:P('dashboard:av inbox:vst conversation:v monitoring:ave qa:avcedx contacts:avcedx approvals:avcp tickets:avespxt customers:avx journey:av interlog:avx ticketlog:avx reports:avcdx recordings:av tasks:avces chat:avc general:avg service:avg activity:av'),scope:{interactions:'team',tickets:'all',tasks:'team'},fields:{phone:'full',email:'full',address:'full'}},
+{id:'admin',name:'System administrator',sys:true,desc:'Platform administration',perms:P('dashboard:av users:avcedsxg roles:avcedg departments:avcedg channels:avcedg master:avcedg service:avg settings:avg security:avg api:avcdg sysmon:av audit:avx'),scope:{interactions:'none',tickets:'none',tasks:'own'},fields:{phone:'hide',email:'hide',address:'hide'}}];
+const STATUSES=['Open','Assigned','On Progress','Pending','Escalated','Resolved','Closed','Reopened'],PRIOS=['Low','Medium','High','Urgent'];
+const ST_C={Open:'blue',Assigned:'blue','On Progress':'teal',Pending:'warn',Escalated:'vio',Resolved:'good',Closed:'',Reopened:'bad'},PR_C={Low:'',Medium:'blue',High:'warn',Urgent:'bad'};
+const isDone=t=>['Resolved','Closed'].includes(t.status);
+
