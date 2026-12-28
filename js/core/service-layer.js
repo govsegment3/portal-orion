@@ -5,7 +5,38 @@
 class Denied extends Error{}class Invalid extends Error{}
 const SS={get(k){try{return sessionStorage.getItem(k)}catch(e){return SS.m?.[k]}},set(k,v){try{v==null?sessionStorage.removeItem(k):sessionStorage.setItem(k,v)}catch(e){(SS.m??={})[k]=v}}};
 let sid=null;const session=()=>sid&&DB.sessions.find(s=>s.id===sid&&!s.endedAt);
-const me=()=>{const s=session(),u=s&&U(s.userId);return u&&u.active?u:null};
+const me = () => {
+    const s = session();
+
+    const profile =
+        window.OrionFirebaseSession?.getProfile();
+
+    if (
+        !s ||
+        !profile ||
+        profile.active !== true ||
+        s.userId !== profile.legacyId
+    ) {
+        return null;
+    }
+
+    const u = U(s.userId);
+
+    if (!u) return null;
+
+    Object.assign(u, {
+        uid: profile.uid,
+        name: profile.name,
+        email: profile.email,
+        roleId: profile.roleId,
+        active: profile.active,
+        teams: [...profile.teams],
+        depts: [...profile.depts],
+        overrides: {}
+    });
+
+    return u;
+};
 const roleOf=u=>get('roles',u.roleId)||{perms:{},scope:{},fields:{}};
 const can=(m,a='access',u=me())=>{if(!u||!u.active)return false;const o=u.overrides?.[m+'.'+a];return o?o==='allow':!!roleOf(u).perms[m]?.includes(a)};
 const scope=(k,u=me())=>roleOf(u).scope?.[k]||'own';
