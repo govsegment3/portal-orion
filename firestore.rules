@@ -1,0 +1,577 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==================================================
+    // 1. AUTHENTICATION AND AUTHORIZATION
+    // ==================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId;
+    }
+
+    function hasActiveAdminProfile(uid) {
+      let profile = get(
+        /databases/$(database)/documents/users/$(uid)
+      ).data;
+
+      return profile.active == true
+        && profile.roleId == 'admin';
+    }
+
+    function isMigrationAdmin() {
+      return isSignedIn()
+        && request.auth.uid == '0ba421u3oBbPpQComNoaPMzrWaE3'
+        && hasActiveAdminProfile(request.auth.uid);
+    }
+
+    // ==================================================
+    // 2. DATA VALIDATION
+    // ==================================================
+
+    function validDepartment(id) {
+      let data = request.resource.data;
+
+      return data.keys().hasAll([
+          'id', 'name'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name'
+        ])
+        && data.id == id
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100;
+    }
+
+    function validTeam(id) {
+      let data = request.resource.data;
+
+      return data.keys().hasAll([
+          'id', 'name', 'leadId'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'leadId'
+        ])
+        && data.id == id
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.leadId is string;
+    }
+
+    function isActiveSupervisor(staffId) {
+      let staff = get(
+        /databases/$(database)/documents/staff/$(staffId)
+      ).data;
+
+      return staff.roleId == 'supervisor'
+        && staff.active == true;
+    }
+
+    // ==================================================
+    // 3. USERS
+    // ==================================================
+
+    match /users/{userId} {
+
+      allow get: if isOwner(userId);
+
+      allow list: if false;
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 4. STAFF
+    // ==================================================
+
+    match /staff/{staffId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 5. ROLES
+    // ==================================================
+
+    match /roles/{roleId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 6. DEPARTMENTS
+    // ==================================================
+
+    match /departments/{departmentId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create: if isMigrationAdmin()
+        && validDepartment(departmentId);
+
+      allow update: if isMigrationAdmin()
+        && validDepartment(departmentId)
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly(['name']);
+
+      allow delete: if false;
+    }
+
+    // ==================================================
+    // 7. TEAMS
+    // ==================================================
+
+    match /teams/{teamId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create: if isMigrationAdmin()
+        && validTeam(teamId)
+        && (
+          request.resource.data.leadId == ''
+          || isActiveSupervisor(
+            request.resource.data.leadId
+          )
+        );
+
+      allow update: if isMigrationAdmin()
+        && validTeam(teamId)
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly(['name', 'leadId'])
+        && (
+          request.resource.data.leadId == resource.data.leadId
+          || request.resource.data.leadId == ''
+          || isActiveSupervisor(
+            request.resource.data.leadId
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // ==================================================
+    // 8. CHANNELS
+    // ==================================================
+
+    match /channels/{channelId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 9. CATEGORIES
+    // ==================================================
+
+    match /categories/{categoryId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 10. QA CRITERIA
+    // ==================================================
+
+    match /qaCriteria/{criteriaId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 11. TEMPLATES
+    // ==================================================
+
+    match /templates/{templateId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 12. SETTINGS
+    // ==================================================
+
+    match /settings/{settingsId} {
+
+      allow read: if isMigrationAdmin();
+
+      allow create, update, delete: if false;
+    }
+
+    // ==================================================
+    // 13. DEFAULT DENY
+    // ==================================================
+
+    // Collection tickets
+match /tickets/{ticketId} {
+
+  // Mengambil profil pengguna dari Firestore
+  function ticketUser() {
+    return get(
+      /databases/$(database)/documents/users/$(request.auth.uid)
+    ).data;
+  }
+
+  // Memastikan pengguna sudah login dan aktif
+  function isActiveTicketUser() {
+    return isSignedIn()
+      && ticketUser().active == true;
+  }
+
+  // Memvalidasi struktur tiket baru
+  function validNewTicket() {
+
+    let d = request.resource.data;
+
+    let fields = [
+      'id', 'subject', 'desc', 'customerId',
+      'interactionId', 'category', 'sub',
+      'priority', 'status', 'deptId',
+      'assigneeId', 'createdBy', 'createdAt',
+      'dueAt', 'resolution', 'verified',
+      'parentId', 'remarks', 'docs',
+      'history', 'escalations'
+    ];
+
+    let sla = {
+      'Low': 96,
+      'Medium': 48,
+      'High': 24,
+      'Urgent': 8
+    };
+
+    return d.keys().hasAll(fields)
+      && d.keys().hasOnly(fields)
+
+      && d.id == ticketId
+
+      && d.subject is string
+      && d.subject.size() > 0
+      && d.subject.size() <= 200
+
+      && d.desc is string
+      && d.desc.size() > 0
+      && d.desc.size() <= 5000
+
+      && d.customerId == 'CUS-1001'
+
+      && exists(
+        /databases/$(database)/documents/customers/$(d.customerId)
+      )
+
+      && d.category in [
+        'Delivery', 'Billing', 'Product',
+        'Returns', 'Account', 'General'
+      ]
+
+      && d.priority in [
+        'Low', 'Medium', 'High', 'Urgent'
+      ]
+
+      && d.deptId in ['logistics', 'returns']
+
+      && d.status == 'Open'
+
+      && d.createdBy == ticketUser().legacyId
+
+      && d.createdAt is int
+      && d.createdAt >= request.time.toMillis() - 300000
+      && d.createdAt <= request.time.toMillis() + 300000
+
+      && d.dueAt == d.createdAt
+        + sla[d.priority] * 3600000
+
+      && d.interactionId == null
+      && d.parentId == null
+      && d.assigneeId == null
+
+      && d.sub == ''
+      && d.resolution == ''
+      && d.verified == null
+
+      && d.remarks == []
+      && d.docs == []
+      && d.escalations == []
+
+      && d.history == [{
+        'at': d.createdAt,
+        'by': d.createdBy,
+        'action': 'Created',
+        'detail': 'Opened manually'
+      }];
+  }
+
+  // Agent dapat membuat tiket
+  allow create: if isActiveTicketUser()
+    && ticketUser().roleId == 'agent'
+    && validNewTicket();
+
+  // Pembacaan tiket berdasarkan role
+  allow read: if isActiveTicketUser()
+    && (
+      (
+        ticketUser().roleId == 'agent'
+        && resource.data.createdBy == ticketUser().legacyId
+      )
+      ||
+      (
+        ticketUser().roleId == 'backroom'
+        && resource.data.deptId in ticketUser().depts
+      )
+      ||
+      ticketUser().roleId == 'supervisor'
+    );
+
+  // Perubahan status akan diintegrasikan selanjutnya
+  // Validate additional ticket history
+function validStatusHistory(action, detail) {
+
+  let old = resource.data;
+
+  let d = request.resource.data;
+
+  let entry = d.history[d.history.size() - 1];
+
+  return entry.at is int
+
+    && entry.at >= request.time.toMillis() - 300000
+
+    && entry.at <= request.time.toMillis() + 300000
+
+    && d.history == old.history.concat([{
+      'at': entry.at,
+      'by': ticketUser().legacyId,
+      'action': action,
+      'detail': detail
+    }]);
+}
+
+// Open -> On Progress
+function validStartTicket() {
+
+  let old = resource.data;
+
+  let d = request.resource.data;
+
+  return old.status == 'Open'
+
+    && old.assigneeId == null
+
+    && d.status == 'On Progress'
+
+    && d.assigneeId == ticketUser().legacyId
+
+    && d.diff(old).affectedKeys().hasOnly([
+      'status',
+      'assigneeId',
+      'history'
+    ])
+
+    && validStatusHistory(
+      'Status',
+      'Open to On Progress'
+    );
+}
+
+// On Progress -> Resolved
+function validResolveTicket() {
+
+  let old = resource.data;
+
+  let d = request.resource.data;
+
+  return old.status == 'On Progress'
+
+    && old.assigneeId == ticketUser().legacyId
+
+    && d.status == 'Resolved'
+
+    && d.resolution is string
+
+    && d.resolution.size() > 0
+
+    && d.resolution.size() <= 5000
+
+    && d.resolvedAt is int
+
+    && d.resolvedAt ==
+      d.history[d.history.size() - 1].at
+
+    && d.verified == null
+
+    && d.diff(old).affectedKeys().hasOnly([
+      'status',
+      'resolution',
+      'resolvedAt',
+      'history',
+      'verified'
+    ])
+
+    && validStatusHistory(
+      'Resolved',
+      'On Progress to Resolved'
+    );
+}
+
+// Verify resolved ticket
+function validVerifyTicket() {
+
+  let old = resource.data;
+
+  let d = request.resource.data;
+
+  return old.status == 'Resolved'
+
+    && old.verified == null
+
+    && old.assigneeId != ticketUser().legacyId
+
+    && d.verified is map
+
+    && d.verified == {
+      'by': ticketUser().legacyId,
+      'at': d.history[d.history.size() - 1].at
+    }
+
+    && d.diff(old).affectedKeys().hasOnly([
+      'verified',
+      'history'
+    ])
+
+    && validStatusHistory(
+      'Verified',
+      'Outcome confirmed'
+    );
+}
+
+// Close verified ticket
+function validCloseTicket() {
+
+  let old = resource.data;
+
+  let d = request.resource.data;
+
+  return old.status == 'Resolved'
+
+    && old.verified is map
+
+    && old.resolution is string
+
+    && old.resolution.size() > 0
+
+    && old.parentId == null
+
+    && d.status == 'Closed'
+
+    && d.closedAt is int
+
+    && d.closedAt ==
+      d.history[d.history.size() - 1].at
+
+    && d.diff(old).affectedKeys().hasOnly([
+      'status',
+      'closedAt',
+      'history'
+    ])
+
+    && validStatusHistory(
+      'Closed',
+      'Resolved to Closed'
+    );
+}
+
+// Ticket workflow authorization
+allow update: if isActiveTicketUser()
+
+  && (
+
+    // Backroom starts handling or resolves
+    (
+      ticketUser().roleId == 'backroom'
+
+      && resource.data.deptId in ticketUser().depts
+
+      && (
+        validStartTicket() ||
+        validResolveTicket()
+      )
+    )
+
+    ||
+
+    // Agent who created the ticket
+    // or Supervisor verifies the outcome
+    (
+      (
+        (
+          ticketUser().roleId == 'agent'
+
+          && resource.data.createdBy
+            == ticketUser().legacyId
+        )
+
+        ||
+
+        ticketUser().roleId == 'supervisor'
+      )
+
+      && validVerifyTicket()
+    )
+
+    ||
+
+    // Assigned Backroom or Supervisor
+    // closes the verified ticket
+    (
+      (
+        (
+          ticketUser().roleId == 'backroom'
+
+          && resource.data.deptId in ticketUser().depts
+
+          && resource.data.assigneeId
+            == ticketUser().legacyId
+        )
+
+        ||
+
+        ticketUser().roleId == 'supervisor'
+      )
+
+      && validCloseTicket()
+    )
+
+  );
+
+// Ticket deletion remains prohibited
+allow delete: if false;
+}
+    
+    match /{document=**} {
+
+      allow read, write: if false;
+    }
+  }
+}

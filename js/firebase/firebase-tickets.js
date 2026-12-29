@@ -1,0 +1,1616 @@
+'use strict';
+
+window.OrionFirebaseTickets = (() => {
+
+    const SLA_HOURS = {
+        Low: 96,
+        Medium: 48,
+        High: 24,
+        Urgent: 8
+    };
+
+    const CATEGORIES = [
+        "Delivery",
+        "Billing",
+        "Product",
+        "Returns",
+        "Account",
+        "General"
+    ];
+
+    async function createTicket(payload) {
+
+        const firebaseContext = window.OrionFirebase;
+
+        if (!firebaseContext?.ready) {
+            throw new Error("Firebase is not ready.");
+        }
+
+        const { auth, db } = firebaseContext;
+
+        const user = auth.currentUser;
+
+        const profile =
+            window.OrionFirebaseSession.getProfile();
+
+        const crmUser = me();
+
+        // Validate authentication
+        if (!user || !profile || !crmUser) {
+            throw new Error("Your session has ended.");
+        }
+
+        // Validate role and account status
+        if (
+            profile.active !== true ||
+            profile.roleId !== "agent" ||
+            crmUser.roleId !== "agent"
+        ) {
+            throw new Error("Agent access required.");
+        }
+
+        if (!can("tickets", "create")) {
+            throw new Error(
+                "You do not have permission to create tickets."
+            );
+        }
+
+        if (crmUser.id !== profile.legacyId) {
+            throw new Error("Invalid CRM user mapping.");
+        }
+
+        // Validate ticket fields
+        const subject =
+            String(payload.subject || "").trim();
+
+        const desc =
+            String(payload.desc || "").trim();
+
+        if (!subject || subject.length > 200) {
+            throw new Error("Enter a valid ticket subject.");
+        }
+
+        if (!desc || desc.length > 5000) {
+            throw new Error("Enter a valid ticket description.");
+        }
+
+        if (payload.customerId !== "CUS-1001") {
+            throw new Error(
+                "For testing, select Andi Santoso."
+            );
+        }
+
+        if (!CATEGORIES.includes(payload.category)) {
+            throw new Error("Invalid ticket category.");
+        }
+
+        if (
+            !["logistics", "returns"].includes(payload.deptId)
+        ) {
+            throw new Error(
+                "For testing, select Logistics or Returns."
+            );
+        }
+
+        if (!Object.hasOwn(SLA_HOURS, payload.priority)) {
+            throw new Error("Invalid ticket priority.");
+        }
+
+        // Generate unique ticket ID
+        const uniqueId =
+            db.collection("tickets").doc().id;
+
+        const ref = db.collection("tickets")
+            .doc("TCK-" + uniqueId);
+
+        const createdAt = Date.now();
+
+        const createdBy = crmUser.id;
+
+        // Build ticket using the existing CRM structure
+        const ticket = {
+
+            id: ref.id,
+
+            subject,
+            desc,
+
+            customerId: payload.customerId,
+            interactionId: null,
+
+            category: payload.category,
+            sub: "",
+
+            priority: payload.priority,
+            status: "Open",
+
+            deptId: payload.deptId,
+            assigneeId: null,
+
+            createdBy,
+            createdAt,
+
+            dueAt: createdAt +
+                SLA_HOURS[payload.priority] * 3600000,
+
+            resolution: "",
+            verified: null,
+
+            parentId: null,
+
+            remarks: [],
+            docs: [],
+            escalations: [],
+
+            history: [{
+                at: createdAt,
+                by: createdBy,
+                action: "Created",
+                detail: "Opened manually"
+            }]
+        };
+
+        // Save ticket to Cloud Firestore
+        await ref.set(ticket);
+
+        console.log(
+            "[Orion Firebase] Ticket saved:",
+            ref.id
+        );
+
+        return ticket;
+    }
+
+    async function getTickets() {
+
+        const { auth, db, ready } =
+            window.OrionFirebase;
+
+        const user = auth.currentUser;
+
+        const profile =
+            window.OrionFirebaseSession.getProfile();
+
+        const crmUser = me();
+
+        if (
+            !ready ||
+            !user ||
+            !profile ||
+            !crmUser ||
+            profile.active !== true ||
+            profile.legacyId !== crmUser.id ||
+            profile.roleId !== crmUser.roleId
+        ) {
+            throw new Error("Invalid CRM session.");
+        }
+
+        if (!can("tickets", "view")) {
+            throw new Error("Ticket access denied.");
+        }
+
+        const uid = user.uid;
+
+        let query = db.collection("tickets");
+
+        switch (profile.roleId) {
+
+            case "agent":
+
+                query = query.where(
+                    "createdBy",
+                    "==",
+                    crmUser.id
+                );
+
+                break;
+
+            case "backroom":
+
+                if (
+                    !Array.isArray(profile.depts) ||
+                    profile.depts.length === 0
+                ) {
+                    return [];
+                }
+
+                query = query.where(
+                    "deptId",
+                    "in",
+                    profile.depts
+                );
+
+                break;
+
+            case "supervisor":
+
+                // Supervisor can read all tickets
+                break;
+
+            default:
+
+                throw new Error("Ticket access denied.");
+        }
+
+        const snapshot = await query.get({
+            source: "server"
+        });
+
+        if (auth.currentUser?.uid !== uid) {
+            throw new Error("User session has changed.");
+        }
+
+        const tickets = snapshot.docs.map(doc => ({
+            ...doc.data(),
+            id: doc.id
+        }));
+
+        console.log(
+            "[Orion Firebase] Tickets loaded:",
+            tickets.length
+        );
+
+        return tickets;
+    }
+
+async function updateTicketStatus(
+    ticketId,
+    nextStatus,
+    resolution = ""
+) {
+
+    const { auth, db } =
+        window.OrionFirebase;
+
+    const firebaseUser = auth.currentUser;
+
+    const profile =
+        window.OrionFirebaseSession.getProfile();
+
+    const crmUser = me();
+
+    if (
+        !firebaseUser ||
+        !profile ||
+        !crmUser ||
+        profile.active !== true ||
+        profile.legacyId !== crmUser.id ||
+        profile.roleId !== "backroom" ||
+        crmUser.roleId !== "backroom"
+    ) {
+        throw new Error("Backroom access required.");
+    }
+
+    if (!can("tickets", "edit")) {
+        throw new Error("Ticket edit access denied.");
+    }
+
+    const ref = db.collection("tickets")
+        .doc(ticketId);
+
+    await db.runTransaction(async transaction => {
+
+        const snapshot =
+            await transaction.get(ref);
+
+        if (!snapshot.exists) {
+            throw new Error("Ticket not found.");
+        }
+
+        if (
+            auth.currentUser?.uid !== firebaseUser.uid
+        ) {
+            throw new Error("User session has changed.");
+        }
+
+        const ticket = snapshot.data();
+
+        if (
+            !profile.depts.includes(ticket.deptId)
+        ) {
+            throw new Error(
+                "Ticket is outside your department."
+            );
+        }
+
+        const at = Date.now();
+
+        let changes;
+
+        // Open -> On Progress
+        if (nextStatus === "On Progress") {
+
+            if (
+                ticket.status !== "Open" ||
+                ticket.assigneeId !== null
+            ) {
+                throw new Error(
+                    "Ticket is no longer available."
+                );
+            }
+
+            changes = {
+
+                status: "On Progress",
+
+                assigneeId: crmUser.id,
+
+                history: [
+                    ...ticket.history,
+                    {
+                        at,
+                        by: crmUser.id,
+                        action: "Status",
+                        detail: "Open to On Progress"
+                    }
+                ]
+            };
+
+        // On Progress -> Resolved
+        } else if (nextStatus === "Resolved") {
+
+            if (
+                ticket.status !== "On Progress" ||
+                ticket.assigneeId !== crmUser.id
+            ) {
+                throw new Error(
+                    "Only the assigned Backroom can resolve this ticket."
+                );
+            }
+
+            const text = String(resolution).trim();
+
+            if (!text || text.length > 5000) {
+                throw new Error(
+                    "Enter a valid resolution."
+                );
+            }
+
+            changes = {
+
+                status: "Resolved",
+
+                resolution: text,
+
+                resolvedAt: at,
+
+                verified: null,
+
+                history: [
+                    ...ticket.history,
+                    {
+                        at,
+                        by: crmUser.id,
+                        action: "Resolved",
+                        detail: "On Progress to Resolved"
+                    }
+                ]
+            };
+
+        } else {
+
+            throw new Error(
+                "Invalid ticket status transition."
+            );
+
+        }
+
+        transaction.update(ref, changes);
+
+    });
+
+    console.log(
+        "[Orion Firebase] Ticket updated:",
+        ticketId,
+        nextStatus
+    );
+
+    return nextStatus;
+}
+
+async function finalizeTicket(ticketId, mode) {
+
+    const { auth, db } =
+        window.OrionFirebase;
+
+    const firebaseUser = auth.currentUser;
+
+    const profile =
+        window.OrionFirebaseSession.getProfile();
+
+    const crmUser = me();
+
+    if (
+        !firebaseUser ||
+        !profile ||
+        !crmUser ||
+        profile.active !== true ||
+        profile.legacyId !== crmUser.id ||
+        profile.roleId !== crmUser.roleId
+    ) {
+        throw new Error("Invalid CRM session.");
+    }
+
+    const ref = db.collection("tickets")
+        .doc(ticketId);
+
+    await db.runTransaction(async transaction => {
+
+        const snapshot =
+            await transaction.get(ref);
+
+        if (!snapshot.exists) {
+            throw new Error("Ticket not found.");
+        }
+
+        if (
+            auth.currentUser?.uid !== firebaseUser.uid
+        ) {
+            throw new Error("User session has changed.");
+        }
+
+        const ticket = snapshot.data();
+
+        if (ticket.status !== "Resolved") {
+            throw new Error(
+                "Ticket must be resolved first."
+            );
+        }
+
+        const at = Date.now();
+
+        let changes;
+
+        // Verify ticket
+        if (mode === "verify") {
+
+            const allowed =
+
+                (
+                    crmUser.roleId === "agent" &&
+                    ticket.createdBy === crmUser.id
+                )
+
+                ||
+
+                (
+                    crmUser.roleId === "supervisor" &&
+                    can("tickets", "approve")
+                );
+
+            if (
+                !allowed ||
+                ticket.verified ||
+                ticket.assigneeId === crmUser.id
+            ) {
+                throw new Error(
+                    "Ticket verification is not allowed."
+                );
+            }
+
+            changes = {
+
+                verified: {
+
+                    by: crmUser.id,
+
+                    at
+                },
+
+                history: [
+                    ...ticket.history,
+                    {
+                        at,
+                        by: crmUser.id,
+                        action: "Verified",
+                        detail: "Outcome confirmed"
+                    }
+                ]
+            };
+
+        // Close ticket
+        } else if (mode === "close") {
+
+            const allowed =
+
+                (
+                    crmUser.roleId === "backroom" &&
+                    ticket.assigneeId === crmUser.id &&
+                    profile.depts.includes(ticket.deptId)
+                )
+
+                ||
+
+                crmUser.roleId === "supervisor";
+
+            if (
+                !allowed ||
+                !can("tickets", "edit")
+            ) {
+                throw new Error(
+                    "Ticket closing is not allowed."
+                );
+            }
+
+            if (!ticket.verified) {
+
+                throw new Error(
+                    "Ticket must be verified before closing."
+                );
+
+            }
+
+            changes = {
+
+                status: "Closed",
+
+                closedAt: at,
+
+                history: [
+                    ...ticket.history,
+                    {
+                        at,
+                        by: crmUser.id,
+                        action: "Closed",
+                        detail: "Resolved to Closed"
+                    }
+                ]
+            };
+
+        } else {
+
+            throw new Error(
+                "Invalid finalization action."
+            );
+
+        }
+
+        transaction.update(ref, changes);
+
+    });
+
+    console.log(
+        "[Orion Firebase] Ticket finalized:",
+        ticketId,
+        mode
+    );
+
+    return true;
+}
+
+return {
+    createTicket,
+    getTickets,
+    updateTicketStatus,
+    finalizeTicket
+};
+
+})();
+
+// Preserve original ticket form handler
+const originalNewTicketForm = FORMS.newTicket;
+
+// Integrate existing ticket form with Firebase
+FORMS.newTicket = async function (p, d, f) {
+
+    const currentUser = me();
+
+    if (!currentUser) {
+        throw new Invalid("Your session has ended.");
+    }
+
+    // Preserve legacy behavior for roles
+    // that have not been migrated yet
+    if (currentUser.roleId !== "agent") {
+        return originalNewTicketForm(p, d, f);
+    }
+
+    // Pilot supports standalone manual tickets
+    if (d.int || d.parent) {
+        throw new Invalid(
+            "Firebase pilot currently supports manual tickets only."
+        );
+    }
+
+    const button = f.querySelector(
+        "button:not([type='button'])"
+    );
+
+    // Prevent duplicate submissions
+    if (button?.disabled) {
+        return;
+    }
+
+    if (button) {
+        button.disabled = true;
+    }
+
+    try {
+
+        const ticket =
+            await window.OrionFirebaseTickets.createTicket({
+
+                ...p,
+
+                customerId: d.cus || p.customerId
+
+            });
+
+        pop();
+
+        toast(
+            ticket.id +
+            " successfully saved to Firebase."
+        );
+
+        window.OrionFirebaseTicketView?.refresh();
+
+    } catch (error) {
+
+        console.error(
+            "[Orion Firebase] Ticket creation failed:",
+            error
+        );
+
+        throw new Invalid(
+            error.message || "Failed to save ticket."
+        );
+
+    } finally {
+
+        if (button) {
+            button.disabled = false;
+        }
+
+    }
+
+};
+
+/* ==========================================
+   FIREBASE TICKET VIEW INTEGRATION
+========================================== */
+
+window.OrionFirebaseTicketView = (() => {
+
+    const originalView = V.tickets;
+    const originalOpenTicket = ACT.openT;
+    const originalExport = ACT.expT;
+
+    const originalTicketLog = V.ticketlog;
+    const originalActivityLog = V.activity;
+    const originalTicketLogExport = ACT.expL;
+
+    const ticketPages = [
+        "tickets",
+        "ticketlog",
+        "activity"
+    ];
+
+    let state = null;
+
+    function sessionKey() {
+
+        const user =
+            window.OrionFirebase.auth.currentUser;
+
+        const profile =
+            window.OrionFirebaseSession.getProfile();
+
+        const crmUser = me();
+
+        if (
+            !user ||
+            !profile ||
+            !crmUser ||
+            profile.active !== true ||
+            profile.legacyId !== crmUser.id ||
+            profile.roleId !== crmUser.roleId ||
+            !can("tickets", "view")
+        ) {
+            return null;
+        }
+
+        if (
+            !["agent", "backroom", "supervisor"]
+                .includes(profile.roleId)
+        ) {
+            return null;
+        }
+
+        return JSON.stringify([
+            user.uid,
+            profile.legacyId,
+            profile.roleId,
+            profile.depts || []
+        ]);
+    }
+
+    function clearState() {
+
+        state = null;
+
+        S._tk = [];
+        S._tl = [];
+
+    }
+
+    function getState() {
+
+        const key = sessionKey();
+
+        if (!key) {
+            clearState();
+            return null;
+        }
+
+        if (!state || state.key !== key) {
+
+            state = {
+                key,
+                status: "idle",
+                rows: [],
+                error: ""
+            };
+        }
+
+        return state;
+    }
+
+    async function loadTickets(current) {
+
+        if (!current ||
+            current.status === "loading") {
+            return;
+        }
+
+        current.status = "loading";
+        current.rows = [];
+        current.error = "";
+
+        S._tk = [];
+
+        try {
+
+            const tickets =
+                await window.OrionFirebaseTickets
+                    .getTickets();
+
+            if (
+                state !== current ||
+                sessionKey() !== current.key
+            ) {
+                return;
+            }
+
+            current.rows = tickets;
+            current.status = "ready";
+
+        } catch (error) {
+
+            if (
+                state !== current ||
+                sessionKey() !== current.key
+            ) {
+                return;
+            }
+
+            current.rows = [];
+            current.status = "error";
+
+            current.error =
+                error.message || "Unable to load tickets.";
+
+            console.error(
+                "[Orion Firebase]",
+                error
+            );
+        }
+
+        if (
+            state === current &&
+            sessionKey() === current.key &&
+            ticketPages.includes(parse().p)
+        ) {
+            render();
+        }
+    }
+
+    // Manual refresh
+    function refreshTickets() {
+
+        if (!ticketPages.includes(parse().p)) {
+            return;
+        }
+
+        const current = getState();
+
+        if (!current ||
+            current.status === "loading") {
+            return;
+        }
+
+        loadTickets(current);
+
+        render();
+    }
+
+    ACT.refreshFirebaseTickets =
+        refreshTickets;
+
+    // Reuse the original Tickets view
+    V.tickets = function (id, user) {
+
+        const current = getState();
+
+        if (!current) {
+
+            return ph(
+                "Tickets",
+                "Ticket access unavailable."
+            );
+        }
+
+        if (current.status === "idle") {
+            loadTickets(current);
+        }
+
+        let message = "Data source: Cloud Firestore";
+
+        if (current.status === "loading") {
+
+            message = "Loading tickets from Firebase...";
+
+        } else if (current.status === "error") {
+
+            message = current.error;
+
+        }
+
+        const toolbar = `
+            <div class="row"
+                style="margin-bottom:12px">
+
+                <span class="mut sm">
+                    ${esc(message)}
+                </span>
+
+                <span class="sp"></span>
+
+                ${btn(
+                    "Refresh",
+                    "refreshFirebaseTickets"
+                )}
+
+            </div>
+        `;
+
+        // Temporarily supply Firestore tickets
+        // to the original synchronous view.
+        const originalQuery = Q.tickets;
+
+        Q.tickets = () => current.rows;
+
+        try {
+
+            const html = originalView(
+                current.status === "ready" ? id : null,
+                user
+            );
+
+            return toolbar + html;
+
+        } finally {
+
+            // Restore the legacy query for
+            // modules not migrated yet.
+            Q.tickets = originalQuery;
+
+        }
+    };
+
+    // Open Firebase ticket details
+    ACT.openT = function (data) {
+
+        const cloudId =
+            /^TCK-[A-Za-z0-9]{20}$/.test(data.id);
+
+        if (
+            !cloudId &&
+            parse().p !== "tickets"
+        ) {
+            return originalOpenTicket(data);
+        }
+
+        const current = getState();
+
+        const ticket = current?.status === "ready"
+            ? current.rows.find(t => t.id === data.id)
+            : null;
+
+        if (!ticket) {
+
+            toast(
+                "Firebase ticket is not available.",
+                1
+            );
+
+            return;
+        }
+
+        const key = current.key;
+
+        push({
+
+            k: "drawer",
+
+            title: ticket.id,
+
+            html: () => {
+
+                if (
+                    sessionKey() !== key ||
+                    state?.key !== key
+                ) {
+                    return head("Access unavailable");
+                }
+
+                const t = state.rows.find(
+                    item => item.id === data.id
+                );
+
+                if (!t) {
+                    return head("Ticket unavailable");
+                }
+
+                return head(
+                    t.id,
+                    "Cloud Firestore"
+                ) + `
+
+                    <div class="lb">
+
+                        <div class="col">
+
+                            <h3>${esc(t.subject)}</h3>
+
+                            <p class="pre">
+                                ${esc(t.desc)}
+                            </p>
+
+                            ${
+                                t.resolution
+                                    ? `
+                                        <div class="card">
+                                            <h3>Resolution</h3>
+                                            <p class="pre">
+                                                ${esc(t.resolution)}
+                                            </p>
+                                        </div>
+                                    `
+                                    : ""
+                            }
+
+                            <dl class="kv">
+
+                                <dt>Customer</dt>
+                                <dd>
+                                    ${esc(cust(t.customerId).name)}
+                                </dd>
+
+                                <dt>Status</dt>
+                                <dd>${esc(t.status)}</dd>
+
+                                <dt>Priority</dt>
+                                <dd>${esc(t.priority)}</dd>
+
+                                <dt>Category</dt>
+                                <dd>${esc(t.category)}</dd>
+
+                                <dt>Department</dt>
+                                <dd>
+                                    ${esc(dname(t.deptId))}
+                                </dd>
+
+                                <dt>Created by</dt>
+                                <dd>
+                                    ${esc(uname(t.createdBy))}
+                                </dd>
+
+                                <dt>Created</dt>
+                                <dd>${F.dt(t.createdAt)}</dd>
+
+                                <dt>Due date</dt>
+                                <dd>${F.dt(t.dueAt)}</dd>
+
+                                <dt>Assignee</dt>
+                                <dd>
+                                    ${t.assigneeId
+                                        ? esc(uname(t.assigneeId))
+                                        : "Unassigned"}
+                                </dd>
+
+                                <dt>Verification</dt>
+
+                                <dd>
+                                    ${
+                                        t.verified
+                                            ? "Verified by " +
+                                            esc(uname(t.verified.by)) +
+                                            " — " +
+                                            F.dt(t.verified.at)
+
+                                            : "Not verified"
+                                    }
+                                </dd>
+
+                            </dl>
+
+                        </div>
+
+                    </div>
+
+                    <div class="lf">
+
+                        ${
+                            me()?.roleId === "backroom" &&
+                            can("tickets", "edit") &&
+                            t.status === "Open" &&
+                            t.assigneeId === null
+
+                            ? btn(
+                                "Start handling",
+                                "firebaseStartTicket",
+                                { id: t.id },
+                                "p"
+                            )
+
+                            : ""
+                        }
+
+                        ${
+                            me()?.roleId === "backroom" &&
+                            can("tickets", "edit") &&
+                            t.status === "On Progress" &&
+                            t.assigneeId === me().id
+
+                            ? btn(
+                                "Resolve ticket",
+                                "firebaseResolveTicket",
+                                { id: t.id },
+                                "p"
+                            )
+
+                            : ""
+                        }
+
+                        ${
+    t.status === "Resolved" &&
+    !t.verified &&
+    t.assigneeId !== me()?.id &&
+    (
+        (
+            me()?.roleId === "agent" &&
+            t.createdBy === me()?.id
+        )
+        ||
+        (
+            me()?.roleId === "supervisor" &&
+            can("tickets", "approve")
+        )
+    )
+
+    ? btn(
+        "Verify ticket",
+        "firebaseFinalizeM",
+        {
+            id: t.id,
+            mode: "verify"
+        },
+        "p"
+    )
+
+    : ""
+}
+
+${
+    t.status === "Resolved" &&
+    t.verified &&
+    can("tickets", "edit") &&
+    (
+        (
+            me()?.roleId === "backroom" &&
+            t.assigneeId === me()?.id
+        )
+        ||
+        me()?.roleId === "supervisor"
+    )
+
+    ? btn(
+        "Close ticket",
+        "firebaseFinalizeM",
+        {
+            id: t.id,
+            mode: "close"
+        },
+        "p"
+    )
+
+    : ""
+}
+
+                        ${btn("Close", "close")}
+
+                    </div>
+                `;
+            }
+        });
+    };
+
+    // Protect export against stale ticket data
+    ACT.expT = function (data) {
+
+        if (parse().p === "tickets") {
+
+            if (
+                !state ||
+                state.status !== "ready" ||
+                state.key !== sessionKey() ||
+                !can("tickets", "export")
+            ) {
+                toast("Tickets are not available.", 1);
+                return;
+            }
+        }
+
+        return originalExport(data);
+    };
+
+    // Clear ticket data when leaving the page
+    window.addEventListener("hashchange", () => {
+
+        if (
+            !ticketPages.includes(parse().p) &&
+            state
+        ) {
+            clearState();
+        }
+
+    });
+
+    // Clear ticket data when authentication changes
+    window.OrionFirebase.auth.onAuthStateChanged(
+        user => {
+
+            if (
+                state &&
+                (!user || sessionKey() !== state.key)
+            ) {
+                clearState();
+            }
+
+        }
+    );
+
+    /* ==========================================
+    FIREBASE LOG INTEGRATION
+    ========================================== */
+
+// Shared log toolbar
+function logToolbar(current, label) {
+
+    let message = label;
+
+    if (current.status === "loading") {
+
+        message = "Loading data from Firebase...";
+
+    } else if (current.status === "error") {
+
+        message = current.error;
+
+    }
+
+    return `
+        <div class="row"
+            style="margin-bottom:12px">
+
+            <span class="mut sm">
+                ${esc(message)}
+            </span>
+
+            <span class="sp"></span>
+
+            ${btn(
+                "Refresh",
+                "refreshFirebaseTickets"
+            )}
+
+        </div>
+    `;
+}
+
+// Reuse the original Ticket Log view
+V.ticketlog = function () {
+
+    if (!can("ticketlog", "view")) {
+
+        S._tl = [];
+
+        return ph(
+            "Ticket log",
+            "Access denied."
+        );
+    }
+
+    const current = getState();
+
+    if (!current) {
+
+        S._tl = [];
+
+        return ph(
+            "Ticket log",
+            "Ticket access unavailable."
+        );
+    }
+
+    if (current.status === "idle") {
+
+        loadTickets(current);
+
+    }
+
+    const originalQuery = Q.tickets;
+
+    // Supply Firebase tickets to existing Ticket Log
+    Q.tickets = () => current.rows;
+
+    try {
+
+        return logToolbar(
+            current,
+            "Data source: Cloud Firestore"
+        ) + originalTicketLog();
+
+    } finally {
+
+        Q.tickets = originalQuery;
+
+    }
+};
+
+// Protect Ticket Log export
+ACT.expL = function (data) {
+
+    if (
+        !state ||
+        state.status !== "ready" ||
+        state.key !== sessionKey() ||
+        !can("ticketlog", "export")
+    ) {
+
+        toast("Ticket log is not available.", 1);
+
+        return;
+    }
+
+    return originalTicketLogExport(data);
+};
+
+// Reuse the original activity log components
+V.activity = function (id, user) {
+
+    // Preserve legacy activity for roles
+    // without operational ticket access.
+    if (
+        !["agent", "backroom", "supervisor"]
+            .includes(user.roleId)
+    ) {
+
+        return originalActivityLog(id, user);
+
+    }
+
+    if (!can("activity", "view")) {
+
+        return ph(
+            "My activity log",
+            "Access denied."
+        );
+    }
+
+    const current = getState();
+
+    if (!current) {
+
+        return ph(
+            "My activity log",
+            "Activity access unavailable."
+        );
+    }
+
+    if (current.status === "idle") {
+
+        loadTickets(current);
+
+    }
+
+    const labels = {
+
+        Created: "Ticket created",
+
+        Status: "Ticket status changed",
+
+        Assigned: "Ticket assigned",
+
+        Resolved: "Ticket resolved",
+
+        Verified: "Ticket verified",
+
+        Closed: "Ticket closed",
+
+        Escalated: "Ticket escalated",
+
+        Reopened: "Ticket reopened",
+
+        Edited: "Ticket edited"
+    };
+
+    // Existing local activity logs
+    const localActivities = DB.audit.filter(
+        item => item.by === user.id
+    );
+
+    // Derive ticket activities from Firestore history
+    const firebaseActivities = current.rows.flatMap(
+
+        ticket =>
+
+            (ticket.history || [])
+
+                .map((h, index) => ({
+                    history: h,
+                    index
+                }))
+
+                .filter(item =>
+                    item.history.by === user.id
+                )
+
+                .map(({ history, index }) => ({
+
+                    id: ticket.id + "-H-" + index,
+
+                    at: history.at,
+
+                    by: history.by,
+
+                    action:
+                        labels[history.action]
+                        || history.action,
+
+                    target: ticket.id,
+
+                    detail: history.detail || "",
+
+                    ok: true
+                }))
+    );
+
+    const q = flt("act", "q");
+
+    const activities = [
+        ...localActivities,
+        ...firebaseActivities
+    ].filter(item =>
+
+        has(
+            q,
+            item.action,
+            item.target,
+            item.detail
+        )
+
+    );
+
+    return logToolbar(
+
+        current,
+
+        "Ticket activities: Firebase | Other activities: local"
+
+    ) + ph(
+
+        "My activity log",
+
+        "Everything you did in Kanalia, recorded automatically"
+
+    ) + filters("act", [{
+
+        t: "search",
+
+        n: "q",
+
+        l: "Search activity"
+
+    }]) + logT("act", activities);
+};
+
+return {
+    refresh: refreshTickets
+};
+
+})();
+
+/* ==========================================
+   BACKROOM TICKET ACTIONS
+========================================== */
+
+// Start handling ticket
+ACT.firebaseStartTicket = async function (data) {
+
+    try {
+
+        await window.OrionFirebaseTickets
+            .updateTicketStatus(
+                data.id,
+                "On Progress"
+            );
+
+        closeAll();
+
+        toast("Ticket is now On Progress.");
+
+        window.OrionFirebaseTicketView.refresh();
+
+    } catch (error) {
+
+        console.error(error);
+
+        toast(error.message, 1);
+
+        window.OrionFirebaseTicketView.refresh();
+
+    }
+};
+
+// Open resolution form
+ACT.firebaseResolveTicket = function (data) {
+
+    formModal(
+        "Resolve ticket",
+        "firebaseResolveForm",
+        [{
+            n: "resolution",
+            l: "Resolution",
+            t: "area",
+            req: 1,
+            w: 1
+        }],
+        {
+            d: {
+                id: data.id
+            },
+            save: "Resolve ticket"
+        }
+    );
+};
+
+// Submit resolution
+FORMS.firebaseResolveForm = async function (p, d, f) {
+
+    const button = f.querySelector(
+        "button:not([type='button'])"
+    );
+
+    if (button?.disabled) {
+        return;
+    }
+
+    if (button) {
+        button.disabled = true;
+    }
+
+    try {
+
+        await window.OrionFirebaseTickets
+            .updateTicketStatus(
+                d.id,
+                "Resolved",
+                p.resolution
+            );
+
+        closeAll();
+
+        toast("Ticket successfully resolved.");
+
+        window.OrionFirebaseTicketView.refresh();
+
+    } catch (error) {
+
+        console.error(error);
+
+        throw new Invalid(error.message);
+
+    } finally {
+
+        if (button) {
+            button.disabled = false;
+        }
+
+    }
+};
+
+/* ==========================================
+   TICKET FINALIZATION ACTIONS
+========================================== */
+
+ACT.firebaseFinalizeM = function (data) {
+
+    const verifying = data.mode === "verify";
+
+    confirmM(
+
+        verifying
+            ? "Verify ticket"
+            : "Close ticket",
+
+        verifying
+            ? "Confirm that the ticket resolution is correct."
+            : "Confirm that this verified ticket can be closed.",
+
+        verifying
+            ? "Verify ticket"
+            : "Close ticket",
+
+        "firebaseFinalize",
+
+        {
+            id: data.id,
+            mode: data.mode
+        }
+    );
+};
+
+FORMS.firebaseFinalize = async function (p, d, f) {
+
+    const button = f.querySelector(
+        "button:not([type='button'])"
+    );
+
+    if (button?.disabled) {
+        return;
+    }
+
+    if (button) {
+        button.disabled = true;
+    }
+
+    try {
+
+        await window.OrionFirebaseTickets
+            .finalizeTicket(d.id, d.mode);
+
+        closeAll();
+
+        toast(
+            d.mode === "verify"
+                ? "Ticket successfully verified."
+                : "Ticket successfully closed."
+        );
+
+        window.OrionFirebaseTicketView.refresh();
+
+    } catch (error) {
+
+        console.error(error);
+
+        throw new Invalid(error.message);
+
+    } finally {
+
+        if (button) {
+            button.disabled = false;
+        }
+    }
+};
