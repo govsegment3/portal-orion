@@ -246,6 +246,19 @@ match /tickets/{ticketId} {
       && ticketUser().active == true;
   }
 
+  function validLinkedInteraction(d) {
+  let path = /databases/$(database)/documents/interactions/$(d.interactionId);
+  let old = get(path).data;
+  let after = getAfter(path).data;
+
+  return old.source == 'pilot'
+    && old.agentId == ticketUser().legacyId
+    && old.customerId == d.customerId
+    && old.status in ['active', 'pending']
+    && (!('ticketId' in old) || old.ticketId == null)
+    && after.ticketId == d.id;
+}
+
   // Memvalidasi struktur tiket baru
   function validNewTicket() {
 
@@ -310,7 +323,15 @@ match /tickets/{ticketId} {
       && d.dueAt == d.createdAt
         + sla[d.priority] * 3600000
 
-      && d.interactionId == null
+      && (
+  d.interactionId == null
+  ||
+  (
+    d.interactionId is string
+    && d.interactionId.matches('INT-[A-Za-z0-9]{20}')
+    && validLinkedInteraction(d)
+  )
+)
       && d.parentId == null
       && d.assigneeId == null
 
@@ -326,7 +347,11 @@ match /tickets/{ticketId} {
         'at': d.createdAt,
         'by': d.createdBy,
         'action': 'Created',
-        'detail': 'Opened manually'
+        'detail': (
+  d.interactionId == null
+    ? 'Opened manually'
+    : 'Opened from ' + d.interactionId
+)
       }];
   }
 
@@ -656,6 +681,21 @@ allow delete: if false;
       return a.active == true && a.roleId == 'agent' && team in a.teams;
     }
 
+    function validTaskInteraction(d) {
+    let i = get(
+        /databases/$(database)/documents/interactions/$(d.refId)
+    ).data;
+
+    let p = customerProfile();
+
+    return p.roleId == 'agent'
+        && d.ownerId == p.legacyId
+        && i.agentId == p.legacyId
+        && i.source == 'pilot'
+        && i.customerId == d.customerId
+        && i.status in ['active', 'pending'];
+}
+
     function validTaskTicket(d) {
       let t = get(/databases/$(database)/documents/tickets/$(d.refId)).data;
       let p = customerProfile();
@@ -686,9 +726,21 @@ allow delete: if false;
         && d.priority in ['Low','Medium','High','Urgent'] && d.status == 'Open'
         && d.customerId is string
         && (d.customerId == '' || (validCustomerId(d.customerId)
-          && exists(/databases/$(database)/documents/customers/$(d.customerId))))
+        && exists(/databases/$(database)/documents/customers/$(d.customerId))))
         && d.refId is string
-        && (d.refId == '' || (d.refId.matches('TCK-[A-Za-z0-9]{20}') && validTaskTicket(d)));
+        && (
+            d.refId == ''
+            ||
+            (
+                d.refId.matches('TCK-[A-Za-z0-9]{20}')
+                && validTaskTicket(d)
+            )
+            ||
+            (
+                d.refId.matches('INT-[A-Za-z0-9]{20}')
+                && validTaskInteraction(d)
+            )
+        );
     }
 
     match /tasks/{taskId} {
@@ -703,6 +755,327 @@ allow delete: if false;
         && request.resource.data.updatedBy == customerProfile().legacyId;
       allow delete: if false;
     }
+
+    // ======================================================
+// COLLECTION INTERACTIONS - FIRESTORE INBOX PILOT
+// ======================================================
+
+match /interactions/{interactionId} {
+
+  // Validasi hubungan tiket dengan interaksi
+  function validNewTicketLink(id, old) {
+    let path = /databases/$(database)/documents/tickets/$(id);
+    let t = getAfter(path).data;
+
+    return !exists(path)
+      && t.id == id
+      && t.interactionId == interactionId
+      && t.customerId == old.customerId
+      && t.createdBy == old.agentId
+      && t.status == 'Open';
+  }
+
+  function validLinkTicket() {
+    let old = resource.data;
+    let d = request.resource.data;
+
+    return old.status in ['active', 'pending']
+      && (!('ticketId' in old) || old.ticketId == null)
+      && d.diff(old).affectedKeys().hasOnly(['ticketId'])
+      && 'ticketId' in d
+      && d.ticketId is string
+      && d.ticketId.matches('TCK-[A-Za-z0-9]{20}')
+      && validNewTicketLink(d.ticketId, old);
+  }
+
+  function validPilotMessage(m) {
+
+    return m is map
+
+      && m.keys().hasAll([
+        'from', 'by', 'text', 'at'
+      ])
+
+      && m.keys().hasOnly([
+        'from', 'by', 'text', 'at'
+      ])
+
+      && m.text is string
+      && m.text.size() > 0
+      && m.text.size() <= 2000
+
+      && taskTime(m.at);
+  }
+
+
+  // Validate new interaction
+
+  function validNewInteraction() {
+
+    let d = request.resource.data;
+
+    let p = customerProfile();
+
+    let fields = [
+      'id',
+      'source',
+      'agentId',
+      'teamId',
+      'customerId',
+      'channel',
+      'subject',
+      'status',
+      'startedAt',
+      'acceptedAt',
+      'endedAt',
+      'category',
+      'disposition',
+      'messages'
+    ];
+
+    return d.keys().hasAll(fields)
+      && d.keys().hasOnly(fields)
+
+      && interactionId.matches('INT-[A-Za-z0-9]{20}')
+
+      && d.id == interactionId
+      && d.source == 'pilot'
+
+      && d.agentId == p.legacyId
+      && d.teamId in p.teams
+
+      && d.customerId is string
+      && validCustomerId(d.customerId)
+
+      && exists(
+        /databases/$(database)/documents/customers/$(d.customerId)
+      )
+
+      && d.channel in [
+        'whatsapp',
+        'email',
+        'fbm',
+        'fbc',
+        'igdm',
+        'igc',
+        'web'
+      ]
+
+      && d.subject is string
+      && d.subject.size() > 0
+      && d.subject.size() <= 200
+
+      && d.status == 'queued'
+
+      && taskTime(d.startedAt)
+
+      && d.acceptedAt == null
+      && d.endedAt == null
+
+      && d.category == ''
+      && d.disposition == ''
+
+      && d.messages is list
+      && d.messages.size() == 1
+
+      && validPilotMessage(d.messages[0])
+
+      && d.messages[0].from == 'customer'
+      && d.messages[0].by == ''
+      && d.messages[0].at == d.startedAt;
+  }
+
+
+  // Accept interaction
+
+  function validAccept() {
+
+    let old = resource.data;
+
+    let d = request.resource.data;
+
+    return old.status == 'queued'
+
+      && d.status == 'active'
+
+      && taskTime(d.acceptedAt)
+
+      && d.acceptedAt >= old.startedAt
+
+      && d.diff(old).affectedKeys().hasOnly([
+        'status',
+        'acceptedAt'
+      ]);
+  }
+
+
+  // Pending and Resume
+
+  function validPendingResume() {
+
+    let old = resource.data;
+
+    let d = request.resource.data;
+
+    return (
+
+        (
+          old.status == 'active'
+          && d.status == 'pending'
+        )
+
+        ||
+
+        (
+          old.status == 'pending'
+          && d.status == 'active'
+        )
+
+      )
+
+      && d.diff(old).affectedKeys().hasOnly([
+        'status'
+      ]);
+  }
+
+
+  // Append reply or internal note
+
+  function validAppendMessage() {
+
+    let old = resource.data;
+
+    let d = request.resource.data;
+
+    let m = d.messages[d.messages.size() - 1];
+
+    return old.status in ['active', 'pending']
+
+      && d.diff(old).affectedKeys().hasOnly([
+        'messages'
+      ])
+
+      && d.messages is list
+
+      && old.messages.size() < 50
+
+      && d.messages.size() == old.messages.size() + 1
+
+      && validPilotMessage(m)
+
+      && m.from in ['agent', 'note']
+
+      && m.by == customerProfile().legacyId
+
+      && d.messages == old.messages.concat([m]);
+  }
+
+
+  // End interaction
+
+  function validEndInteraction() {
+
+    let old = resource.data;
+
+    let d = request.resource.data;
+
+    return old.status in ['active', 'pending']
+
+      && d.status == 'ended'
+
+      && taskTime(d.endedAt)
+
+      && d.endedAt >= old.acceptedAt
+
+      && d.category in [
+        'Delivery',
+        'Billing',
+        'Product',
+        'Returns',
+        'Account',
+        'General'
+      ]
+
+      && (
+    d.disposition in [
+        'Resolved at first contact',
+        'No customer response'
+    ]
+    ||
+    (
+        d.disposition == 'Ticket created'
+        && 'ticketId' in old
+        && old.ticketId is string
+        && old.ticketId.matches('TCK-[A-Za-z0-9]{20}')
+    )
+)
+
+      && d.diff(old).affectedKeys().hasOnly([
+        'status',
+        'endedAt',
+        'category',
+        'disposition'
+      ]);
+  }
+
+
+  // Agent can read own interactions
+
+  allow read: if (
+
+    customerRole(['agent'])
+
+    && resource.data.agentId
+      == customerProfile().legacyId
+
+  )
+
+  ||
+
+  (
+
+    customerRole(['supervisor'])
+
+    && resource.data.teamId
+      in customerProfile().teams
+
+  );
+
+
+  // Agent can create a pilot interaction
+
+  allow create: if customerRole(['agent'])
+
+    && validNewInteraction();
+
+
+  // Agent can only update own pilot interactions
+
+allow update: if customerRole(['agent'])
+
+  && resource.data.agentId
+    == customerProfile().legacyId
+
+  && resource.data.source == 'pilot'
+
+  && (
+
+    validLinkTicket()
+
+    || validAccept()
+
+    || validPendingResume()
+
+    || validAppendMessage()
+
+    || validEndInteraction()
+
+  );
+
+
+  allow delete: if false;
+
+}
 
     match /{document=**} {
 

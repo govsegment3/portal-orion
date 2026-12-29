@@ -214,43 +214,59 @@ window.OrionFirebaseTasks = (() => {
         // Validate related ticket
 
         if (refId) {
+    if (/^INT-[A-Za-z0-9]{20}$/.test(refId)) {
 
-            if (!/^TCK-[A-Za-z0-9]{20}$/.test(refId)) {
-                throw new Error(
-                    'Only Firebase tickets can be linked.'
-                );
-            }
-
-            const tickets =
-                await window.OrionFirebaseTickets.getTickets();
-
-            const t = tickets.find(
-                x => x.id === refId
-            );
-
-            if (
-                !t ||
-                (
-                    owner.id !== c.id &&
-                    t.createdBy !== owner.id
-                )
-            ) {
-                throw new Error(
-                    'Ticket unavailable to the selected owner.'
-                );
-            }
-
-            if (
-                customerId &&
-                customerId !== t.customerId
-            ) {
-                throw new Error(
-                    'Customer must match the selected ticket.'
-                );
-            }
-
-            customerId = t.customerId;
+        if (c.role !== "agent" || owner.id !== c.id) {
+            throw new Error("Interaction access denied.");
         }
+
+        const interactions =
+            await window.OrionFirebaseInbox.list();
+
+        const interaction = interactions.find(
+            x => x.id === refId
+        );
+
+        if (!interaction) {
+            throw new Error("Interaction unavailable.");
+        }
+
+        if (
+            !["active", "pending"].includes(interaction.status)
+        ) {
+            throw new Error("Interaction is not active.");
+        }
+
+        if (
+            customerId &&
+            customerId !== interaction.customerId
+        ) {
+            throw new Error("Customer must match interaction.");
+        }
+
+        customerId = interaction.customerId;
+
+    } else {
+
+        if (!/^TCK-[A-Za-z0-9]{20}$/.test(refId)) {
+            throw new Error("Invalid reference.");
+        }
+
+        const t = (
+            await window.OrionFirebaseTickets.getTickets()
+        ).find(x => x.id === refId);
+
+        if (!t || owner.id !== c.id && t.createdBy !== owner.id) {
+            throw new Error("Ticket unavailable.");
+        }
+
+        if (customerId && customerId !== t.customerId) {
+            throw new Error("Customer must match ticket.");
+        }
+
+        customerId = t.customerId;
+    }
+}
 
         // Validate customer
 
@@ -529,152 +545,117 @@ window.OrionFirebaseTasksView = (() => {
 
     ACT.taskM = async d => {
 
-        if (
-            d.ref &&
-            !/^TCK-[A-Za-z0-9]{20}$/.test(d.ref)
-        ) {
-            toast(
-                'Follow-ups from demo interactions are not migrated yet.',
-                1
-            );
+    if (opening || !can("tasks", "create")) return;
 
-            return;
-        }
+    opening = true;
 
-        if (
-            opening ||
-            !can('tasks', 'create')
-        ) return;
+    const k = key();
+    const route = location.hash;
 
-        opening = true;
+    try {
 
-        const k = key();
-        const route = location.hash;
+        const [customers, tickets, owners] =
+            await Promise.all([
+                window.OrionFirebaseCustomers.list(),
+                window.OrionFirebaseTickets.getTickets(),
+                api.owners()
+            ]);
 
-        try {
+        let interaction = null;
 
-            const [customers, tickets, owners] =
-                await Promise.all([
+        if (/^INT-[A-Za-z0-9]{20}$/.test(d.ref || "")) {
 
-                    window.OrionFirebaseCustomers.list(),
-
-                    window.OrionFirebaseTickets.getTickets(),
-
-                    api.owners()
-
-                ]);
+            interaction = (
+                await window.OrionFirebaseInbox.list()
+            ).find(x => x.id === d.ref);
 
             if (
-                key() !== k ||
-                location.hash !== route
-            ) return;
-
-            formModal(
-
-                'New follow-up',
-
-                'task',
-
-                [
-
-                    {
-                        l: 'Title',
-                        n: 'title',
-                        req: 1,
-                        w: 1
-                    },
-
-                    {
-                        l: 'Due',
-                        n: 'dueAt',
-                        t: 'datetime-local',
-                        req: 1,
-                        v: localIso(now() + DAY)
-                    },
-
-                    {
-                        l: 'Priority',
-                        n: 'priority',
-                        t: 'select',
-                        o: PRIOS,
-                        v: 'Medium'
-                    },
-
-                    ...(owners.length > 1 ? [{
-
-                        l: 'Assign to',
-                        n: 'ownerId',
-                        t: 'select',
-
-                        o: owners.map(
-                            x => [x.id, x.name]
-                        ),
-
-                        w: 1
-
-                    }] : []),
-
-                    {
-                        l: 'Customer (optional)',
-                        n: 'customerId',
-                        t: 'select',
-
-                        o: [
-                            ['', 'None'],
-                            ...customers.map(
-                                c => [c.id, c.name]
-                            )
-                        ],
-
-                        v: d.cus || '',
-                        w: 1
-                    },
-
-                    {
-                        l: 'Ticket (optional)',
-                        n: 'refId',
-                        t: 'select',
-
-                        o: [
-                            ['', 'None'],
-                            ...tickets.map(
-                                t => [
-                                    t.id,
-                                    t.id + ' — ' + t.subject
-                                ]
-                            )
-                        ],
-
-                        v: d.ref || '',
-                        w: 1
-                    },
-
-                    {
-                        l: 'Notes',
-                        n: 'notes',
-                        t: 'area',
-                        w: 1
-                    }
-
-                ],
-
-                {
-                    save: 'Save follow-up',
-                    sub: 'Choose an existing Firebase customer or ticket, or leave both empty.'
-                }
-
-            );
-
-        } catch (e) {
-
-            toast(e.message, 1);
-
-        } finally {
-
-            opening = false;
-
+                !interaction ||
+                !["active", "pending"].includes(interaction.status)
+            ) {
+                throw new Error("Interaction unavailable.");
+            }
         }
-    };
+
+        if (key() !== k || location.hash !== route) return;
+
+        const references = [
+            ["", "None"],
+            ...tickets.map(t => [
+                t.id,
+                t.id + " — " + t.subject
+            ])
+        ];
+
+        if (interaction) {
+            references.push([
+                interaction.id,
+                interaction.id + " — " + interaction.subject
+            ]);
+        }
+
+        formModal("New follow-up", "task", [
+
+            {l:"Title", n:"title", req:1, w:1},
+
+            {
+                l:"Due",
+                n:"dueAt",
+                t:"datetime-local",
+                req:1,
+                v:localIso(now()+DAY)
+            },
+
+            {
+                l:"Priority",
+                n:"priority",
+                t:"select",
+                o:PRIOS,
+                v:"Medium"
+            },
+
+            ...(owners.length > 1 ? [{
+                l:"Assign to",
+                n:"ownerId",
+                t:"select",
+                o:owners.map(x => [x.id,x.name]),
+                w:1
+            }] : []),
+
+            {
+                l:"Customer (optional)",
+                n:"customerId",
+                t:"select",
+                o:[
+                    ["","None"],
+                    ...customers.map(c => [c.id,c.name])
+                ],
+                v:interaction?.customerId || d.cus || "",
+                w:1
+            },
+
+            {
+                l:"Related to (optional)",
+                n:"refId",
+                t:"select",
+                o:references,
+                v:d.ref || "",
+                w:1
+            },
+
+            {l:"Notes", n:"notes", t:"area", w:1}
+
+        ], {
+            save:"Save follow-up",
+            sub:"Schedule a follow-up using Firebase."
+        });
+
+    } catch (e) {
+        toast(e.message, 1);
+    } finally {
+        opening = false;
+    }
+};
 
     // Save follow-up
 

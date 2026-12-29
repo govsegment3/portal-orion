@@ -92,9 +92,23 @@ window.OrionFirebaseCustomerView = (() => {
         if(!s||s.status==='loading')return;
         s.status='loading';s.rows=[];s.tickets=[];s.error='';S._cus=[];
         try{
-            const [rows,tickets]=await Promise.all([service.list(true),window.OrionFirebaseTickets.getTickets()]);
+            const [rows, tickets, interactions] = await Promise.all([
+
+    service.list(true),
+
+    window.OrionFirebaseTickets.getTickets(),
+
+    window.OrionFirebaseInbox.listForJourney()
+
+]);
             if(state!==s||key()!==s.key)return;
-            s.rows=rows;s.tickets=tickets;s.status='ready';
+            s.rows = rows;
+
+s.tickets = tickets;
+
+s.interactions = interactions;
+
+s.status = 'ready';
         }catch(e){
             if(state!==s||key()!==s.key)return;
             s.error=e.message||'Unable to load customers.';s.status='error';
@@ -108,7 +122,7 @@ window.OrionFirebaseCustomerView = (() => {
     ACT.refreshFirebaseCustomers=refresh;
     function toolbar(s,journey){
         const message=s.status==='loading'?'Loading from Firebase…':s.status==='error'?s.error:
-            'Data source: Cloud Firestore — '+(journey?'ticket events only; interactions not migrated':'customer profiles and tickets; interactions not migrated');
+            'Data source: Cloud Firestore — customers, tickets and pilot interactions';
         return '<div class="row" style="margin-bottom:12px"><span class="mut sm">'+esc(message)+'</span><span class="sp"></span>'+
             btn('Refresh','refreshFirebaseCustomers')+'</div>';
     }
@@ -120,7 +134,17 @@ window.OrionFirebaseCustomerView = (() => {
         if(s.status!=='ready')return bar+empty(s.status==='error'?'Unable to load data':'Loading customers');
         if(id&&!s.rows.some(c=>c.id===id))return bar+empty('Customer not found');
         if(journey&&!s.rows.length)return bar+empty('No customers yet');
-        return bar+service.withRows(s.rows,()=>original(id,u),s.tickets,[]);
+        return bar + service.withRows(
+
+    s.rows,
+
+    () => original(id, u),
+
+    s.tickets,
+
+    s.interactions || []
+
+);
     }
     V.customers=(id,u)=>show(legacyCustomers,id,u);
     V.journey=(id,u)=>show(legacyJourney,id,u,true);
@@ -157,7 +181,16 @@ window.OrionFirebaseCustomerView = (() => {
         if(me()?.roleId!=='agent'||!can('tickets','create')){
             toast('Only Agent can create a Firebase manual ticket at this stage.',1);return;
         }
-        if(d.int||d.parent){toast('Interaction and child ticket creation are not migrated yet.',1);return;}
+        if (d.parent) {
+
+    toast(
+        'Child ticket creation is not migrated yet.',
+        1
+    );
+
+    return;
+
+}
         if(opening)return;
         opening=true;
         const k=key(), route=location.hash;
@@ -165,7 +198,48 @@ window.OrionFirebaseCustomerView = (() => {
             const customers=await service.list();
             if(key()!==k||location.hash!==route)return;
             if(!customers.length){toast('Create a customer first.',1);return;}
-            service.withRows(customers,()=>legacyNewTicket(d));
+            let interactions = [];
+
+if (d.int) {
+
+    interactions =
+        await window.OrionFirebaseInbox.list();
+
+    if (
+        key() !== k ||
+        location.hash !== route
+    ) return;
+
+    const interaction = interactions.find(
+        x => x.id === d.int
+    );
+
+    if (
+        !interaction ||
+        interaction.ticketId ||
+        !['active', 'pending'].includes(
+            interaction.status
+        )
+    ) {
+
+        toast('Interaction unavailable.', 1);
+
+        return;
+
+    }
+}
+
+service.withRows(
+
+    customers,
+
+    () => legacyNewTicket(d),
+
+    undefined,
+
+    interactions
+
+);
         }catch(e){toast(e.message,1);}
         finally{opening=false;}
     };

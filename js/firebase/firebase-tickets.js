@@ -114,7 +114,7 @@ window.OrionFirebaseTickets = (() => {
             desc,
 
             customerId: payload.customerId,
-            interactionId: null,
+            interactionId: payload.interactionId || null,
 
             category: payload.category,
             sub: "",
@@ -144,12 +144,82 @@ window.OrionFirebaseTickets = (() => {
                 at: createdAt,
                 by: createdBy,
                 action: "Created",
-                detail: "Opened manually"
+                detail: payload.interactionId
+
+    ? "Opened from " + payload.interactionId
+
+    : "Opened manually"
             }]
         };
 
         // Save ticket to Cloud Firestore
-        await ref.set(ticket);
+        // Save ticket and interaction relationship
+
+if (ticket.interactionId) {
+
+    if (
+        !/^INT-[A-Za-z0-9]{20}$/.test(
+            ticket.interactionId
+        )
+    ) {
+        throw new Error('Invalid interaction ID.');
+    }
+
+    const interactionRef = db
+
+        .collection('interactions')
+
+        .doc(ticket.interactionId);
+
+    await db.runTransaction(async transaction => {
+
+        const snapshot =
+            await transaction.get(interactionRef);
+
+        if (!snapshot.exists) {
+            throw new Error('Interaction not found.');
+        }
+
+        const interaction = snapshot.data();
+
+        if (
+            auth.currentUser?.uid !== user.uid ||
+            interaction.agentId !== createdBy ||
+            interaction.source !== 'pilot' ||
+            interaction.customerId !== ticket.customerId
+        ) {
+            throw new Error('Interaction access denied.');
+        }
+
+        if (
+            !['active', 'pending'].includes(
+                interaction.status
+            )
+        ) {
+            throw new Error(
+                'Interaction must be active or pending.'
+            );
+        }
+
+        if (interaction.ticketId) {
+            throw new Error(
+                'This interaction already has a ticket.'
+            );
+        }
+
+        transaction.set(ref, ticket);
+
+        transaction.update(interactionRef, {
+            ticketId: ticket.id
+        });
+
+    });
+
+} else {
+
+    await ref.set(ticket);
+
+}
 
         console.log(
             "[Orion Firebase] Ticket saved:",
@@ -600,11 +670,13 @@ FORMS.newTicket = async function (p, d, f) {
     }
 
     // Pilot supports standalone manual tickets
-    if (d.int || d.parent) {
-        throw new Invalid(
-            "Firebase pilot currently supports manual tickets only."
-        );
-    }
+    if (d.parent) {
+
+    throw new Invalid(
+        "Child ticket creation is not migrated yet."
+    );
+
+}
 
     const button = f.querySelector(
         "button:not([type='button'])"
@@ -626,7 +698,9 @@ FORMS.newTicket = async function (p, d, f) {
 
                 ...p,
 
-                customerId: d.cus || p.customerId
+                customerId: d.cus || p.customerId,
+
+interactionId: d.int || null
 
             });
 
@@ -638,6 +712,7 @@ FORMS.newTicket = async function (p, d, f) {
         );
 
         window.OrionFirebaseTicketView?.refresh();
+        window.OrionFirebaseInboxView?.refresh();
 
     } catch (error) {
 
