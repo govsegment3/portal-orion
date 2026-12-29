@@ -275,7 +275,8 @@ match /tickets/{ticketId} {
       && d.desc.size() > 0
       && d.desc.size() <= 5000
 
-      && d.customerId == 'CUS-1001'
+      && d.customerId is string
+      && d.customerId.matches('CUS-(1001|[A-Za-z0-9]{20})')
 
       && exists(
         /databases/$(database)/documents/customers/$(d.customerId)
@@ -569,6 +570,64 @@ allow update: if isActiveTicketUser()
 allow delete: if false;
 }
     
+    // Customer summaries are shared with active operational roles.
+    function customerProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function customerRole(roles) {
+      return isSignedIn() && customerProfile().active == true
+        && customerProfile().roleId in roles;
+    }
+
+    function validCustomerId(id) {
+      return id.matches('CUS-(1001|[A-Za-z0-9]{20})');
+    }
+
+    function validCustomerSummary(id) {
+      let d = request.resource.data;
+      let fields = ['id', 'name', 'segment', 'city', 'since'];
+      return validCustomerId(id)
+        && d.keys().hasAll(fields) && d.keys().hasOnly(fields)
+        && d.id == id
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 160
+        && d.segment in ['Regular','Silver','Gold','Corporate']
+        && d.city is string && d.city.size() <= 100
+        && d.since is int && d.since > 0
+        && d.since <= request.time.toMillis() + 300000;
+    }
+
+    match /customers/{customerId} {
+      allow read: if customerRole(['agent','backroom','supervisor']);
+      allow create: if customerRole(['agent'])
+        && validCustomerSummary(customerId)
+        && request.resource.data.since >= request.time.toMillis() - 300000;
+      allow update: if customerRole(['agent'])
+        && validCustomerSummary(customerId)
+        && (('since' in resource.data && request.resource.data.since == resource.data.since)
+          || (!('since' in resource.data)
+            && request.resource.data.since >= request.time.toMillis() - 300000));
+      allow delete: if false;
+    }
+
+    // Contact details are separate: document-level Rules cannot mask individual fields.
+    match /customerDetails/{customerId} {
+      function validDetails() {
+        let d = request.resource.data;
+        let fields = ['phone','email','address','notes'];
+        return validCustomerId(customerId)
+          && existsAfter(/databases/$(database)/documents/customers/$(customerId))
+          && d.keys().hasAll(fields) && d.keys().hasOnly(fields)
+          && d.phone is string && d.phone.size() <= 40
+          && d.email is string && d.email.size() <= 254
+          && d.address is string && d.address.size() <= 500
+          && d.notes is string && d.notes.size() <= 2000;
+      }
+      allow read: if customerRole(['agent','supervisor']);
+      allow create, update: if customerRole(['agent']) && validDetails();
+      allow delete: if false;
+    }
+
     match /{document=**} {
 
       allow read, write: if false;

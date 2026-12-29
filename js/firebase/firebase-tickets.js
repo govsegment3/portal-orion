@@ -74,10 +74,8 @@ window.OrionFirebaseTickets = (() => {
             throw new Error("Enter a valid ticket description.");
         }
 
-        if (payload.customerId !== "CUS-1001") {
-            throw new Error(
-                "For testing, select Andi Santoso."
-            );
+        if (!/^CUS-(?:1001|[A-Za-z0-9]{20})$/.test(payload.customerId || "")) {
+            throw new Error("Select a valid Firebase customer.");
         }
 
         if (!CATEGORIES.includes(payload.category)) {
@@ -587,9 +585,6 @@ return {
 
 })();
 
-// Preserve original ticket form handler
-const originalNewTicketForm = FORMS.newTicket;
-
 // Integrate existing ticket form with Firebase
 FORMS.newTicket = async function (p, d, f) {
 
@@ -599,10 +594,9 @@ FORMS.newTicket = async function (p, d, f) {
         throw new Invalid("Your session has ended.");
     }
 
-    // Preserve legacy behavior for roles
-    // that have not been migrated yet
+    // Do not fall back to local ticket creation.
     if (currentUser.roleId !== "agent") {
-        return originalNewTicketForm(p, d, f);
+        throw new Invalid("Only Agent can create Firebase manual tickets at this stage.");
     }
 
     // Pilot supports standalone manual tickets
@@ -683,7 +677,9 @@ window.OrionFirebaseTicketView = (() => {
     const ticketPages = [
         "tickets",
         "ticketlog",
-        "activity"
+        "activity",
+        "customers",
+        "journey"
     ];
 
     let state = null;
@@ -749,6 +745,7 @@ window.OrionFirebaseTicketView = (() => {
                 key,
                 status: "idle",
                 rows: [],
+                customers: [],
                 error: ""
             };
         }
@@ -765,15 +762,17 @@ window.OrionFirebaseTicketView = (() => {
 
         current.status = "loading";
         current.rows = [];
+        current.customers = [];
         current.error = "";
 
         S._tk = [];
 
         try {
 
-            const tickets =
-                await window.OrionFirebaseTickets
-                    .getTickets();
+            const [tickets, customers] = await Promise.all([
+                window.OrionFirebaseTickets.getTickets(),
+                window.OrionFirebaseCustomers.list()
+            ]);
 
             if (
                 state !== current ||
@@ -783,6 +782,7 @@ window.OrionFirebaseTicketView = (() => {
             }
 
             current.rows = tickets;
+            current.customers = customers;
             current.status = "ready";
 
         } catch (error) {
@@ -817,6 +817,10 @@ window.OrionFirebaseTicketView = (() => {
 
     // Manual refresh
     function refreshTickets() {
+
+        if (["customers","journey"].includes(parse().p)) {
+            window.OrionFirebaseCustomerView?.refresh();
+        }
 
         if (!ticketPages.includes(parse().p)) {
             return;
@@ -892,9 +896,9 @@ window.OrionFirebaseTicketView = (() => {
 
         try {
 
-            const html = originalView(
-                current.status === "ready" ? id : null,
-                user
+            const html = window.OrionFirebaseCustomers.withRows(
+                current.customers,
+                () => originalView(current.status === "ready" ? id : null, user)
             );
 
             return toolbar + html;
@@ -909,7 +913,7 @@ window.OrionFirebaseTicketView = (() => {
     };
 
     // Open Firebase ticket details
-    ACT.openT = function (data) {
+    ACT.openT = async function (data) {
 
         const cloudId =
             /^TCK-[A-Za-z0-9]{20}$/.test(data.id);
@@ -923,17 +927,19 @@ window.OrionFirebaseTicketView = (() => {
 
         const current = getState();
 
-        const ticket = current?.status === "ready"
+        let ticket = current?.status === "ready"
             ? current.rows.find(t => t.id === data.id)
             : null;
 
+        if (!ticket && cloudId && current && current.status !== "loading") {
+            const route = location.hash;
+            await loadTickets(current);
+            if (state !== current || sessionKey() !== current.key || location.hash !== route) return;
+            ticket = current.rows.find(t => t.id === data.id);
+        }
+
         if (!ticket) {
-
-            toast(
-                "Firebase ticket is not available.",
-                1
-            );
-
+            toast("Firebase ticket is not available.", 1);
             return;
         }
 
@@ -994,7 +1000,7 @@ window.OrionFirebaseTicketView = (() => {
 
                                 <dt>Customer</dt>
                                 <dd>
-                                    ${esc(cust(t.customerId).name)}
+                                    ${esc(state.customers.find(c => c.id === t.customerId)?.name || t.customerId)}
                                 </dd>
 
                                 <dt>Status</dt>
@@ -1162,6 +1168,10 @@ ${
             }
         }
 
+        if (parse().p === "tickets") {
+            return csv('tickets','Tickets',['Ticket','Subject','Customer','Category','Priority','Status','Department','Assignee','Created','Due','Resolved'],
+                S._tk.map(t=>[t.id,t.subject,state.customers.find(c=>c.id===t.customerId)?.name||t.customerId,t.category,t.priority,t.status,dname(t.deptId),t.assigneeId?uname(t.assigneeId):'',F.dt(t.createdAt),F.dt(t.dueAt),t.resolvedAt?F.dt(t.resolvedAt):'']));
+        }
         return originalExport(data);
     };
 
