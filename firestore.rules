@@ -96,6 +96,12 @@ service cloud.firestore {
 
       allow read: if isMigrationAdmin();
 
+      // Supervisor can verify an active agent in their own team by staff ID.
+      allow get: if customerRole(['supervisor'])
+        && resource.data.active == true
+        && resource.data.roleId == 'agent'
+        && resource.data.teams.hasAny(customerProfile().teams);
+
       allow create, update, delete: if false;
     }
 
@@ -625,6 +631,76 @@ allow delete: if false;
       }
       allow read: if customerRole(['agent','supervisor']);
       allow create, update: if customerRole(['agent']) && validDetails();
+      allow delete: if false;
+    }
+
+    // Tasks: own tasks, created tasks, or supervisor's assigned teams.
+    function taskScope(d) {
+      let p = customerProfile();
+      return d.ownerId == p.legacyId || d.createdBy == p.legacyId
+        || (p.roleId == 'supervisor' && d.teamId in p.teams);
+    }
+
+    function validTaskOwner(d) {
+      let p = customerProfile();
+      return (d.ownerId == p.legacyId &&
+        ((p.roleId == 'agent' && (d.teamId in p.teams ||
+          (p.teams.size() == 0 && d.teamId == '')))
+          || (p.roleId in ['supervisor','backroom'] && d.teamId == '')))
+        || (p.roleId == 'supervisor' && d.ownerId != p.legacyId
+          && d.teamId in p.teams && activeTaskAgent(d.ownerId, d.teamId));
+    }
+
+    function activeTaskAgent(id, team) {
+      let a = get(/databases/$(database)/documents/staff/$(id)).data;
+      return a.active == true && a.roleId == 'agent' && team in a.teams;
+    }
+
+    function validTaskTicket(d) {
+      let t = get(/databases/$(database)/documents/tickets/$(d.refId)).data;
+      let p = customerProfile();
+      return t.customerId == d.customerId
+        && (p.roleId == 'supervisor'
+          || (p.roleId == 'agent' && t.createdBy == p.legacyId)
+          || (p.roleId == 'backroom' && t.deptId in p.depts))
+        && (d.ownerId == p.legacyId || t.createdBy == d.ownerId);
+    }
+
+    function taskTime(t) {
+      return t is int && t >= request.time.toMillis() - 300000
+        && t <= request.time.toMillis() + 300000;
+    }
+
+    function validNewTask(taskId) {
+      let d = request.resource.data;
+      let fields = ['id','title','notes','ownerId','teamId','refId','customerId',
+        'dueAt','priority','status','createdBy','createdAt','updatedAt','updatedBy'];
+      return d.keys().hasAll(fields) && d.keys().hasOnly(fields)
+        && taskId.matches('TSK-[A-Za-z0-9]{20}') && d.id == taskId
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 200
+        && d.notes is string && d.notes.size() <= 2000
+        && d.ownerId is string && d.teamId is string && validTaskOwner(d)
+        && d.createdBy == customerProfile().legacyId && d.updatedBy == d.createdBy
+        && taskTime(d.createdAt) && d.updatedAt == d.createdAt
+        && d.dueAt is int && d.dueAt > d.createdAt
+        && d.priority in ['Low','Medium','High','Urgent'] && d.status == 'Open'
+        && d.customerId is string
+        && (d.customerId == '' || (validCustomerId(d.customerId)
+          && exists(/databases/$(database)/documents/customers/$(d.customerId))))
+        && d.refId is string
+        && (d.refId == '' || (d.refId.matches('TCK-[A-Za-z0-9]{20}') && validTaskTicket(d)));
+    }
+
+    match /tasks/{taskId} {
+      allow read: if customerRole(['agent','backroom','supervisor']) && taskScope(resource.data);
+      allow create: if customerRole(['agent','backroom','supervisor']) && validNewTask(taskId);
+      allow update: if customerRole(['agent','backroom','supervisor']) && taskScope(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt','updatedBy'])
+        && request.resource.data.status in ['Open','Done']
+        && request.resource.data.status != resource.data.status
+        && taskTime(request.resource.data.updatedAt)
+        && request.resource.data.updatedAt >= resource.data.updatedAt
+        && request.resource.data.updatedBy == customerProfile().legacyId;
       allow delete: if false;
     }
 

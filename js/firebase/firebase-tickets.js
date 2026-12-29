@@ -675,11 +675,12 @@ window.OrionFirebaseTicketView = (() => {
     const originalTicketLogExport = ACT.expL;
 
     const ticketPages = [
-        "tickets",
-        "ticketlog",
-        "activity",
-        "customers",
-        "journey"
+    "tickets",
+    "ticketlog",
+    "activity",
+    "customers",
+    "journey",
+    "tasks"
     ];
 
     let state = null;
