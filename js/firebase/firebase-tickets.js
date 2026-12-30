@@ -2,21 +2,33 @@
 
 window.OrionFirebaseTickets = (() => {
 
-    const SLA_HOURS = {
-        Low: 96,
-        Medium: 48,
-        High: 24,
-        Urgent: 8
-    };
+    function workflowAllows(wf, from, to, role) {
+        return Array.isArray(wf?.transitions?.[from]) &&
+            wf.transitions[from].includes(to) &&
+            Array.isArray(wf?.roles?.[to]) &&
+            wf.roles[to].includes(role);
+    }
 
-    const CATEGORIES = [
-        "Delivery",
-        "Billing",
-        "Product",
-        "Returns",
-        "Account",
-        "General"
+    async function requireTransition(tr, db, from, to, role) {
+        const snap = await tr.get(
+            db.collection("settings").doc("ticketTransitions")
+        );
+
+        if (!snap.exists ||
+            !workflowAllows(snap.data().wf, from, to, role)) {
+            throw new Error(
+                "This status change is disabled by the Administrator."
+            );
+        }
+    }
+
+    const TICKET_PRIORITIES = [
+    "Low",
+    "Medium",
+    "High",
+    "Urgent"
     ];
+
 
     async function createTicket(payload) {
 
@@ -78,21 +90,41 @@ window.OrionFirebaseTickets = (() => {
             throw new Error("Select a valid Firebase customer.");
         }
 
-        if (!CATEGORIES.includes(payload.category)) {
-            throw new Error("Invalid ticket category.");
-        }
+        const categoryId=String(payload.categoryId||"");
+        const [categorySnapshot,deptSnapshot]=await Promise.all([
+            db.collection("categories").doc(categoryId).get({source:"server"}),
+            db.collection("departments").doc(payload.deptId).get({source:"server"})
+        ]);
+        if(!categorySnapshot.exists || !deptSnapshot.exists)throw Error("Category or department is unavailable. Reopen the form.");
+        const category=categorySnapshot.data().name;
 
-        if (
-            !["logistics", "returns"].includes(payload.deptId)
-        ) {
-            throw new Error(
-                "For testing, select Logistics or Returns."
-            );
-        }
+        if (!TICKET_PRIORITIES.includes(payload.priority)) {
+    throw new Error("Invalid ticket priority.");
+}
 
-        if (!Object.hasOwn(SLA_HOURS, payload.priority)) {
-            throw new Error("Invalid ticket priority.");
-        }
+const slaSnapshot = await db
+    .collection("settings")
+    .doc("ticketSla")
+    .get({ source: "server" });
+
+if (!slaSnapshot.exists) {
+    throw new Error("Ticket SLA configuration not found.");
+}
+
+const slaHours = slaSnapshot.data().slaHours;
+const hours = slaHours?.[payload.priority];
+
+if (
+    !Number.isSafeInteger(hours) ||
+    hours < 1 ||
+    hours > 8760
+) {
+    throw new Error("Invalid ticket SLA configuration.");
+}
+
+if (auth.currentUser?.uid !== user.uid) {
+    throw new Error("Your session has changed.");
+}
 
         // Generate unique ticket ID
         const uniqueId =
@@ -116,7 +148,8 @@ window.OrionFirebaseTickets = (() => {
             customerId: payload.customerId,
             interactionId: payload.interactionId || null,
 
-            category: payload.category,
+            category,
+            categoryId,
             sub: "",
 
             priority: payload.priority,
@@ -128,8 +161,7 @@ window.OrionFirebaseTickets = (() => {
             createdBy,
             createdAt,
 
-            dueAt: createdAt +
-                SLA_HOURS[payload.priority] * 3600000,
+            dueAt: createdAt + hours * 3600000,
 
             resolution: "",
             verified: null,
@@ -321,158 +353,61 @@ if (ticket.interactionId) {
         return tickets;
     }
 
-async function updateTicketStatus(
-    ticketId,
-    nextStatus,
-    resolution = ""
-) {
+async function updateTicketStatus(ticketId, nextStatus, resolution="", details={}) {
+    const {auth, db} = window.OrionFirebase;
+    const profile = window.OrionFirebaseSession.getProfile(), u=me();
+    const uid=auth.currentUser?.uid;
+    if (!uid || !profile || profile.uid!==uid || profile.legacyId!==u?.id ||
+        profile.roleId!==u.roleId || !can("tickets","edit") ||
+        !["backroom","supervisor"].includes(u.roleId)) throw Error("Ticket edit access denied.");
 
-    const { auth, db } =
-        window.OrionFirebase;
-
-    const firebaseUser = auth.currentUser;
-
-    const profile =
-        window.OrionFirebaseSession.getProfile();
-
-    const crmUser = me();
-
-    if (
-        !firebaseUser ||
-        !profile ||
-        !crmUser ||
-        profile.active !== true ||
-        profile.legacyId !== crmUser.id ||
-        profile.roleId !== "backroom" ||
-        crmUser.roleId !== "backroom"
-    ) {
-        throw new Error("Backroom access required.");
-    }
-
-    if (!can("tickets", "edit")) {
-        throw new Error("Ticket edit access denied.");
-    }
-
-    const ref = db.collection("tickets")
-        .doc(ticketId);
-
-    await db.runTransaction(async transaction => {
-
-        const snapshot =
-            await transaction.get(ref);
-
-        if (!snapshot.exists) {
-            throw new Error("Ticket not found.");
-        }
-
-        if (
-            auth.currentUser?.uid !== firebaseUser.uid
-        ) {
-            throw new Error("User session has changed.");
-        }
-
-        const ticket = snapshot.data();
-
-        if (
-            !profile.depts.includes(ticket.deptId)
-        ) {
-            throw new Error(
-                "Ticket is outside your department."
-            );
-        }
-
-        const at = Date.now();
-
-        let changes;
-
-        // Open -> On Progress
-        if (nextStatus === "On Progress") {
-
-            if (
-                ticket.status !== "Open" ||
-                ticket.assigneeId !== null
-            ) {
-                throw new Error(
-                    "Ticket is no longer available."
-                );
-            }
-
-            changes = {
-
-                status: "On Progress",
-
-                assigneeId: crmUser.id,
-
-                history: [
-                    ...ticket.history,
-                    {
-                        at,
-                        by: crmUser.id,
-                        action: "Status",
-                        detail: "Open to On Progress"
-                    }
-                ]
-            };
-
-        // On Progress -> Resolved
-        } else if (nextStatus === "Resolved") {
-
-            if (
-                ticket.status !== "On Progress" ||
-                ticket.assigneeId !== crmUser.id
-            ) {
-                throw new Error(
-                    "Only the assigned Backroom can resolve this ticket."
-                );
-            }
-
-            const text = String(resolution).trim();
-
-            if (!text || text.length > 5000) {
-                throw new Error(
-                    "Enter a valid resolution."
-                );
-            }
-
-            changes = {
-
-                status: "Resolved",
-
-                resolution: text,
-
-                resolvedAt: at,
-
-                verified: null,
-
-                history: [
-                    ...ticket.history,
-                    {
-                        at,
-                        by: crmUser.id,
-                        action: "Resolved",
-                        detail: "On Progress to Resolved"
-                    }
-                ]
-            };
-
-        } else {
-
-            throw new Error(
-                "Invalid ticket status transition."
-            );
-
-        }
-
-        transaction.update(ref, changes);
-
+    await db.runTransaction(async tr => {
+        const ref=db.collection("tickets").doc(ticketId);
+        const snap=await tr.get(ref);
+        if (!snap.exists || auth.currentUser?.uid!==uid) throw Error("Ticket unavailable.");
+        const old=snap.data(), from=old.status, at=Date.now();
+        const backroom=u.roleId==="backroom", own=old.assigneeId===u.id;
+        if (backroom && !profile.depts.includes(old.deptId)) throw Error("Outside your department.");
+        await requireTransition(tr,db,from,nextStatus,u.roleId);
+        let patch={status:nextStatus}, action="Status", detail=from+" to "+nextStatus;
+        const reason=String(details.reason||"").trim();
+        if(nextStatus==="On Progress" && backroom &&
+            ["Open","Assigned","Pending","Escalated","Reopened"].includes(from) &&
+            (old.assigneeId===null || own)) {
+            patch.assigneeId=u.id;
+        } else if(nextStatus==="Pending" && backroom && own && ["Assigned","On Progress"].includes(from)) {
+            // Keep current assignee.
+        } else if(nextStatus==="Resolved" && backroom && own && ["On Progress","Pending"].includes(from)) {
+            const text=String(resolution).trim();
+            if(!text || text.length>5000) throw Error("Enter a valid resolution.");
+            Object.assign(patch,{resolution:text,resolvedAt:at,verified:null});
+            action="Resolved";
+        } else if(nextStatus==="Assigned" && can("tickets","assign") &&
+            ["Open","Escalated","Reopened"].includes(from) && old.assigneeId===null) {
+            const a=await tr.get(db.collection("staff").doc(String(details.assigneeId||"")));
+            if(!a.exists || !a.data().active || a.data().roleId!=="backroom" ||
+                !a.data().depts.includes(old.deptId)) throw Error("Choose an active Backroom in this department.");
+            patch.assigneeId=a.id; action="Assigned"; detail="To "+a.id;
+        } else if(nextStatus==="Escalated" && can("tickets","transfer") &&
+            ["Open","Assigned","On Progress","Pending"].includes(from) &&
+            (!backroom || old.assigneeId===null || own)) {
+            const dept=String(details.deptId||"");
+            if(!dept || dept===old.deptId || !reason || reason.length>1000) throw Error("Choose another department and enter a reason.");
+            const target=await tr.get(db.collection("departments").doc(dept));
+            if(!target.exists) throw Error("Department unavailable.");
+            Object.assign(patch,{deptId:dept,assigneeId:null,
+                escalations:[...(old.escalations||[]),{from:old.deptId,to:dept,by:u.id,at,reason}]});
+            action="Escalated"; detail=old.deptId+" to "+dept+": "+reason;
+        } else if(nextStatus==="Reopened" && !backroom && can("tickets","approve") &&
+            ["Resolved","Closed"].includes(from)) {
+            if(!reason || reason.length>1000) throw Error("Enter a reopen reason.");
+            Object.assign(patch,{assigneeId:null,verified:null,resolvedAt:null,closedAt:null});
+            action="Reopened"; detail=reason;
+        } else throw Error("Invalid ticket status change.");
+        if(auth.currentUser?.uid!==uid) throw Error("Session changed.");
+        patch.history=[...old.history,{at,by:u.id,action,detail}];
+        tr.update(ref,patch);
     });
-
-    console.log(
-        "[Orion Firebase] Ticket updated:",
-        ticketId,
-        nextStatus
-    );
-
     return nextStatus;
 }
 
@@ -536,6 +471,7 @@ async function finalizeTicket(ticketId, mode) {
 
                 (
                     crmUser.roleId === "agent" &&
+                    can("tickets", "edit") &&
                     ticket.createdBy === crmUser.id
                 )
 
@@ -600,13 +536,26 @@ async function finalizeTicket(ticketId, mode) {
                 );
             }
 
-            if (!ticket.verified) {
+            const workflowSnapshot = await transaction.get(
+    db.collection("settings").doc("ticketWorkflow")
+);
 
-                throw new Error(
-                    "Ticket must be verified before closing."
-                );
+if (
+    !workflowSnapshot.exists ||
+    typeof workflowSnapshot.data().requireVerify !== "boolean"
+) {
+    throw new Error("Workflow configuration unavailable.");
+}
 
-            }
+const requireVerify =
+    workflowSnapshot.data().requireVerify;
+
+if (requireVerify && !ticket.verified) {
+
+    throw new Error(
+        "Ticket must be verified before closing."
+    );
+}
 
             changes = {
 
@@ -633,6 +582,12 @@ async function finalizeTicket(ticketId, mode) {
 
         }
 
+        if (mode === "close") {
+            await requireTransition(
+                transaction, db, ticket.status, "Closed", crmUser.roleId
+            );
+        }
+
         transaction.update(ref, changes);
 
     });
@@ -650,7 +605,8 @@ return {
     createTicket,
     getTickets,
     updateTicketStatus,
-    finalizeTicket
+    finalizeTicket,
+    workflowAllows
 };
 
 })();
@@ -989,6 +945,43 @@ window.OrionFirebaseTicketView = (() => {
     };
 
     // Open Firebase ticket details
+    ACT.firebaseWorkflowM = async function(data) {
+        const current=getState(), ticket=current?.rows.find(x=>x.id===data.id);
+        if(!ticket || !can("tickets","edit")) return;
+        const key=sessionKey(), db=window.OrionFirebase.db, fields=[];
+        try {
+            if(data.next==="Assigned") {
+                // Existing staff IDs only; validate each against cloud staff.
+                const docs=await db.collection("staff").get({source:"server"});
+                const rows=docs.docs.map(doc=>doc.data());
+                const options=rows.filter(x=>x?.active && x.roleId==="backroom" &&
+                    x.depts?.includes(ticket.deptId)).map(x=>[x.id,x.name]);
+                if(!options.length) throw Error("No active Backroom in this department.");
+                fields.push({n:"assigneeId",l:"Assignee",t:"select",o:options,req:1});
+            } else if(data.next==="Escalated") {
+                const docs=await db.collection("departments").get({source:"server"});
+                const options=docs.docs.filter(x=>x.id!==ticket.deptId).map(x=>[x.id,x.data().name]);
+                if(!options.length) throw Error("No other department available.");
+                fields.push({n:"deptId",l:"Department",t:"select",o:options,req:1});
+            }
+            if(["Escalated","Reopened"].includes(data.next))
+                fields.push({n:"reason",l:"Reason",t:"area",req:1,w:1});
+            if(sessionKey()!==key) return;
+            formModal("Set "+data.next,"firebaseWorkflowForm",fields,
+                {d:{id:data.id,next:data.next},save:"Confirm "+data.next});
+        } catch(e) { toast(e.message,1); }
+    };
+    FORMS.firebaseWorkflowForm=async function(p,d,f) {
+        const button=f.querySelector("button[type='submit'],button.btn.p");
+        if(button?.disabled) return;
+        if(button) button.disabled=true;
+        try {
+            await window.OrionFirebaseTickets.updateTicketStatus(d.id,d.next,"",p);
+            closeAll(); toast("Ticket is now "+d.next); refreshTickets();
+        } catch(e) { throw new Invalid(e.message); }
+        finally { if(button) button.disabled=false; }
+    };
+
     ACT.openT = async function (data) {
 
         const cloudId =
@@ -1020,6 +1013,47 @@ window.OrionFirebaseTicketView = (() => {
         }
 
         const key = current.key;
+
+        const route = location.hash;
+
+let requireVerify = true;
+let wf = null;
+
+try {
+
+    const transitionSnapshot = await window.OrionFirebase.db
+        .collection("settings")
+        .doc("ticketTransitions")
+        .get({source:"server"});
+
+    wf = transitionSnapshot.exists
+        ? transitionSnapshot.data().wf
+        : null;
+    const workflowSnapshot = await window.OrionFirebase.db
+        .collection("settings")
+        .doc("ticketWorkflow")
+        .get({ source: "server" });
+
+    if (
+        workflowSnapshot.exists &&
+        typeof workflowSnapshot.data().requireVerify === "boolean"
+    ) {
+        requireVerify = workflowSnapshot.data().requireVerify;
+    }
+
+} catch (error) {
+    console.error("[Ticket Workflow]", error);
+    toast("Unable to load ticket closing policy.", 1);
+    return;
+}
+
+if (
+    sessionKey() !== key ||
+    state?.key !== key ||
+    location.hash !== route
+) {
+    return;
+}
 
         push({
 
@@ -1136,11 +1170,12 @@ window.OrionFirebaseTicketView = (() => {
                         ${
                             me()?.roleId === "backroom" &&
                             can("tickets", "edit") &&
-                            t.status === "Open" &&
-                            t.assigneeId === null
+                            ["Open","Assigned","Pending","Escalated","Reopened"].includes(t.status) &&
+                            window.OrionFirebaseTickets.workflowAllows(wf,t.status,"On Progress",me()?.roleId) &&
+                            (t.assigneeId === null || t.assigneeId === me()?.id)
 
                             ? btn(
-                                "Start handling",
+                                t.status === "Pending" ? "Resume handling" : "Start handling",
                                 "firebaseStartTicket",
                                 { id: t.id },
                                 "p"
@@ -1152,7 +1187,8 @@ window.OrionFirebaseTicketView = (() => {
                         ${
                             me()?.roleId === "backroom" &&
                             can("tickets", "edit") &&
-                            t.status === "On Progress" &&
+                            ["On Progress","Pending"].includes(t.status) &&
+                            window.OrionFirebaseTickets.workflowAllows(wf,t.status,"Resolved",me()?.roleId) &&
                             t.assigneeId === me().id
 
                             ? btn(
@@ -1172,6 +1208,7 @@ window.OrionFirebaseTicketView = (() => {
     (
         (
             me()?.roleId === "agent" &&
+            can("tickets", "edit") &&
             t.createdBy === me()?.id
         )
         ||
@@ -1196,7 +1233,10 @@ window.OrionFirebaseTicketView = (() => {
 
 ${
     t.status === "Resolved" &&
-    t.verified &&
+    (!requireVerify || t.verified) &&
+    window.OrionFirebaseTickets.workflowAllows(
+        wf,t.status,"Closed",me()?.roleId
+    ) &&
     can("tickets", "edit") &&
     (
         (
@@ -1220,6 +1260,25 @@ ${
     : ""
 }
 
+                        ${can("tickets","edit") && can("tickets","assign") &&
+                           ["backroom","supervisor"].includes(me()?.roleId) && t.assigneeId===null &&
+                           ["Open","Escalated","Reopened"].includes(t.status) &&
+                           window.OrionFirebaseTickets.workflowAllows(wf,t.status,"Assigned",me()?.roleId)
+                           ? btn("Assign","firebaseWorkflowM",{id:t.id,next:"Assigned"},"x") : ""}
+                        ${can("tickets","edit") && me()?.roleId==="backroom" && t.assigneeId===me()?.id &&
+                           ["Assigned","On Progress"].includes(t.status) &&
+                           window.OrionFirebaseTickets.workflowAllows(wf,t.status,"Pending",me()?.roleId)
+                           ? btn("Set pending","firebaseWorkflowM",{id:t.id,next:"Pending"},"x") : ""}
+                        ${can("tickets","edit") && can("tickets","transfer") &&
+                           ["backroom","supervisor"].includes(me()?.roleId) &&
+                           (me().roleId==="supervisor" || t.assigneeId===null || t.assigneeId===me().id) &&
+                           ["Open","Assigned","On Progress","Pending"].includes(t.status) &&
+                           window.OrionFirebaseTickets.workflowAllows(wf,t.status,"Escalated",me()?.roleId)
+                           ? btn("Escalate","firebaseWorkflowM",{id:t.id,next:"Escalated"},"x") : ""}
+                        ${can("tickets","edit") && can("tickets","approve") && me()?.roleId==="supervisor" &&
+                           ["Resolved","Closed"].includes(t.status) &&
+                           window.OrionFirebaseTickets.workflowAllows(wf,t.status,"Reopened",me()?.roleId)
+                           ? btn("Reopen","firebaseWorkflowM",{id:t.id,next:"Reopened"},"x") : ""}
                         ${btn("Close", "close")}
 
                     </div>
@@ -1643,7 +1702,7 @@ ACT.firebaseFinalizeM = function (data) {
 
         verifying
             ? "Confirm that the ticket resolution is correct."
-            : "Confirm that this verified ticket can be closed.",
+            : "Confirm that this ticket can be closed.",
 
         verifying
             ? "Verify ticket"

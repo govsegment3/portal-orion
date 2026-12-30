@@ -4,6 +4,83 @@
 
     let state = null;
 
+    const liveTransitions = {"Open":["Assigned","On Progress","Escalated"],"Assigned":["On Progress","Pending","Escalated"],"On Progress":["Pending","Escalated","Resolved"],"Pending":["On Progress","Escalated","Resolved"],"Escalated":["Assigned","On Progress"],"Resolved":["Closed","Reopened"],"Closed":["Reopened"],"Reopened":["Assigned","On Progress"]};
+    const liveRoles = {"Assigned":["backroom","supervisor"],"On Progress":["backroom"],"Pending":["backroom"],"Escalated":["backroom","supervisor"],"Resolved":["backroom"],"Closed":["backroom","supervisor"],"Reopened":["supervisor"]};
+
+    async function saveWorkflow(change) {
+        const current = state;
+
+        if (!current || !isCurrent(current) ||
+            current.busy || !can("settings","configure")) return;
+
+        current.busy = true;
+        render();
+
+        try {
+            const db = window.OrionFirebase.db;
+            const system = db.collection("settings").doc("system");
+            const mirror = db.collection("settings").doc("ticketTransitions");
+
+            await db.runTransaction(async tr => {
+                const snap = await tr.get(system);
+
+                if (!snap.exists || !isCurrent(current)) {
+                    throw Error("Configuration unavailable.");
+                }
+
+                const wf = snap.data().wf;
+
+                if (change) {
+                    const list = wf[change.kind][change.key];
+
+                    wf[change.kind][change.key] = change.checked
+                        ? [...new Set([...list, change.value])]
+                        : list.filter(x => x !== change.value);
+                }
+
+                tr.update(system, {wf});
+                tr.set(mirror, {wf});
+            });
+
+            if (!isCurrent(current)) return;
+
+            await loadSettings(current);
+
+            if (isCurrent(current)) {
+                toast("Ticket workflow saved to Firebase.");
+            }
+
+        } catch (error) {
+            if (isCurrent(current)) toast(error.message, 1);
+            console.error("[Ticket Workflow]", error);
+
+        } finally {
+            current.busy = false;
+
+            if (isCurrent(current) && parse().p === "settings") {
+                render();
+            }
+        }
+    }
+
+    ACT.syncCloudWorkflow = () => void saveWorkflow(null);
+
+    CHG.cloudWf = (d, el) => {
+        if (
+            d.kind === "transitions" &&
+            liveTransitions[d.key]?.includes(d.value) ||
+            d.kind === "roles" &&
+            liveRoles[d.key]?.includes(d.value)
+        ) {
+            void saveWorkflow({
+                kind: d.kind,
+                key: d.key,
+                value: d.value,
+                checked: el.checked
+            });
+        }
+    };
+
     // Mempertahankan service view Supervisor sementara
     const legacyServiceView = V.service;
 
@@ -44,6 +121,34 @@
             }
 
             request.system = system.data;
+
+            const mirror = settings.find(
+                x => x.documentId === "ticketTransitions"
+            );
+
+            const normalize = value => {
+    if (Array.isArray(value)) {
+        return value.map(normalize);
+    }
+
+    if (value && typeof value === "object") {
+        return Object.fromEntries(
+            Object.keys(value)
+                .sort()
+                .map(key => [
+                    key,
+                    normalize(value[key])
+                ])
+        );
+    }
+
+    return value;
+};
+
+            request.workflowReady =
+                !!mirror?.data?.wf &&
+                JSON.stringify(normalize(mirror.data.wf)) ===
+                JSON.stringify(normalize(system.data.wf));
             request.channels = channels.map(x => x.data);
             request.roles = roles.map(x => x.data);
 
@@ -108,7 +213,7 @@
 
         return ph(
             title,
-            "Configuration from Cloud Firestore (read-only).",
+            "Configuration from Cloud Firestore.",
             btn(
                 "Refresh",
                 "refreshCloudSettings",
@@ -166,108 +271,379 @@
     // SERVICE SETTINGS
     // ==================================================
 
-    V.service = function (...args) {
+    function numberField(label, name, value, max) {
+    return `
+        <label class="fl">
+            <span>${esc(label)}</span>
 
-        // Supervisor masih menggunakan konfigurasi lokal
-        if (me()?.roleId !== "admin") {
+            <input
+                class="in"
+                type="number"
+                name="${esc(name)}"
+                value="${esc(value)}"
+                min="1"
+                max="${max}"
+                step="1"
+                required>
+        </label>
+    `;
+}
 
-            return `
-                <div class="wrn">
-                    This view still uses local configuration.
-                    Firestore access integration is pending.
+V.service = function (...args) {
+
+    if (me()?.roleId !== "admin") {
+        return `
+            <div class="wrn">
+                This view still uses local configuration.
+            </div>
+        ` + legacyServiceView(...args);
+    }
+
+    const current = ensureSettings();
+
+    const heading = ph(
+        "Service settings",
+        "Configuration from Cloud Firestore",
+        btn("Refresh", "refreshCloudSettings", {}, "x")
+    );
+
+    const pending = statusView(current, heading);
+    if (pending) return pending;
+
+    const s = current.system;
+
+    const editable =
+        can("service", "configure") && !current.busy;
+
+    const channelContent = `
+        <div class="fg">
+
+            ${current.channels.map(channel =>
+                numberField(
+                    channel.name,
+                    "channel_" + channel.id,
+                    channel.slaSec,
+                    31536000
+                )
+            ).join("")}
+
+        </div>
+    `;
+
+    const ticketContent = `
+        <div class="fg">
+
+            ${PRIOS.map(priority =>
+                numberField(
+                    priority,
+                    "sla_" + priority,
+                    s.slaHours[priority],
+                    8760
+                )
+            ).join("")}
+
+        </div>
+    `;
+
+    const routingContent = `
+        <div class="fg">
+
+            <label class="fl">
+                <span>Automatic routing</span>
+
+                <select class="in" name="autoRoute">
+                    <option value="false"
+                        ${!s.autoRoute ? "selected" : ""}>
+                        Disabled
+                    </option>
+
+                    <option value="true"
+                        ${s.autoRoute ? "selected" : ""}>
+                        Enabled
+                    </option>
+                </select>
+            </label>
+
+            <label class="fl">
+                <span>Routing method</span>
+
+                <select class="in" name="routing">
+
+                    ${["Least busy", "Round robin"]
+                        .map(method => `
+                            <option
+                                value="${esc(method)}"
+                                ${
+                                    s.routing === method
+                                        ? "selected"
+                                        : ""
+                                }>
+                                ${esc(method)}
+                            </option>
+                        `).join("")}
+
+                </select>
+            </label>
+
+        </div>
+
+        <p class="mut sm" style="margin-top:12px">
+            Automatic dispatch is not yet active
+            in the Firestore pilot.
+        </p>
+    `;
+
+    return heading + `
+        <form data-form="saveCloudService">
+
+            <div class="ferr"></div>
+
+            <fieldset
+                style="border:0;padding:0;margin:0"
+                ${editable ? "" : "disabled"}>
+
+                <div class="grid">
+
+                    ${card(
+                        "Answer target by channel (seconds)",
+                        channelContent,
+                        "s7"
+                    )}
+
+                    <div class="s5 col">
+
+                        ${card(
+                            "Ticket SLA (hours)",
+                            ticketContent,
+                            ""
+                        )}
+
+                        ${card(
+                            "Routing",
+                            routingContent,
+                            ""
+                        )}
+
+                    </div>
+
                 </div>
-            ` + legacyServiceView(...args);
+
+                <div style="margin-top:16px;text-align:right">
+
+                    <button class="btn p" type="submit">
+                        Save changes
+                    </button>
+
+                </div>
+
+            </fieldset>
+
+        </form>
+    `;
+};
+
+FORMS.saveCloudService = async function (p, d, form) {
+
+    const current = state;
+
+    if (
+        !current ||
+        !isCurrent(current) ||
+        !can("service", "configure") ||
+        current.busy
+    ) {
+        return;
+    }
+
+    current.busy = true;
+
+    const submit = form.querySelector(
+        'button[type="submit"]'
+    );
+
+    if (submit) {
+        submit.disabled = true;
+        submit.textContent = "Saving...";
+    }
+
+    try {
+        const db = window.OrionFirebase.db;
+        const batch = db.batch();
+
+        const slaHours = {};
+
+        for (const priority of PRIOS) {
+
+            const value = Number(
+                p["sla_" + priority]
+            );
+
+            if (
+                !Number.isSafeInteger(value) ||
+                value < 1 ||
+                value > 8760
+            ) {
+                throw new Error(
+                    "Invalid SLA for " + priority
+                );
+            }
+
+            slaHours[priority] = value;
         }
 
-        const current = ensureSettings();
+        for (const channel of current.channels) {
 
-        const heading = pageHeading(
-            "Service settings"
+            const value = Number(
+                p["channel_" + channel.id]
+            );
+
+            if (
+                !Number.isSafeInteger(value) ||
+                value < 1 ||
+                value > 31536000
+            ) {
+                throw new Error(
+                    "Invalid target for " + channel.name
+                );
+            }
+
+            if (value !== channel.slaSec) {
+
+                batch.update(
+                    db.collection("channels")
+                        .doc(channel.id),
+                    { slaSec: value }
+                );
+            }
+        }
+
+        if (!["true", "false"].includes(p.autoRoute)) {
+            throw new Error("Invalid routing status.");
+        }
+
+        if (!["Least busy", "Round robin"]
+            .includes(p.routing)) {
+            throw new Error("Invalid routing method.");
+        }
+
+        batch.update(
+            db.collection("settings").doc("system"),
+            {
+                slaHours,
+                autoRoute: p.autoRoute === "true",
+                routing: p.routing
+            }
         );
 
-        const pending = statusView(current, heading);
+        batch.set(
+            db.collection("settings").doc("ticketSla"),
+            { slaHours }
+        );
 
-        if (pending) return pending;
+        if (!isCurrent(current)) {
+            throw new Error("Session has changed.");
+        }
 
-        const s = current.system;
+        await batch.commit();
 
-        // Channel SLA
-        const channelContent = `
-            <div class="fg">
+        if (!isCurrent(current)) return;
 
-                ${current.channels.map(channel =>
-                    readField(
-                        channel.name,
-                        channel.slaSec
-                    )
-                ).join("")}
+        await loadSettings(current);
 
-            </div>
-        `;
+        if (isCurrent(current)) {
+            toast("Service settings saved to Firebase.");
+        }
 
-        // Ticket SLA
-        const ticketContent = `
-            <div class="fg">
+    } catch (error) {
 
-                ${PRIOS.map(priority =>
-                    readField(
-                        priority,
-                        s.slaHours[priority]
-                    )
-                ).join("")}
+        if (isCurrent(current)) {
+            console.error("[Service Settings]", error);
+            toast(error.message, 1);
+        }
 
-            </div>
-        `;
+    } finally {
 
-        // Routing
-        const routingContent = `
-            <div class="fg">
+        current.busy = false;
 
-                ${readField(
-                    "Automatic routing",
-                    s.autoRoute ? "Enabled" : "Disabled"
-                )}
-
-                ${readField(
-                    "Routing method",
-                    s.routing
-                )}
-
-            </div>
-        `;
-
-        return heading + `
-            <div class="grid">
-
-                ${card(
-                    "Answer target by channel (seconds)",
-                    channelContent,
-                    "s7"
-                )}
-
-                <div class="s5 col">
-
-                    ${card(
-                        "Ticket SLA (hours)",
-                        ticketContent,
-                        ""
-                    )}
-
-                    ${card(
-                        "Routing",
-                        routingContent,
-                        ""
-                    )}
-
-                </div>
-
-            </div>
-        `;
-    };
+        if (isCurrent(current) && parse().p === "service") {
+            render();
+        }
+    }
+};
 
     // ==================================================
     // SYSTEM CONFIGURATION
     // ==================================================
+
+    FORMS.saveCloudClosingRules = async function (p, d, form) {
+
+    const current = state;
+
+    if (
+        !current ||
+        !isCurrent(current) ||
+        !can("settings", "configure") ||
+        current.busy
+    ) {
+        return;
+    }
+
+    if (!["true", "false"].includes(p.requireVerify)) {
+        toast("Invalid configuration.", 1);
+        return;
+    }
+
+    current.busy = true;
+
+    const button = form.querySelector(
+        'button[type="submit"]'
+    );
+
+    if (button) button.disabled = true;
+
+    try {
+        const db = window.OrionFirebase.db;
+
+        const requireVerify = p.requireVerify === "true";
+
+        const batch = db.batch();
+
+        batch.update(
+            db.collection("settings").doc("system"),
+            { requireVerify }
+        );
+
+        batch.set(
+            db.collection("settings").doc("ticketWorkflow"),
+            { requireVerify }
+        );
+
+        await batch.commit();
+
+        if (!isCurrent(current)) return;
+
+        await loadSettings(current);
+
+        if (isCurrent(current)) {
+            toast("Closing rules saved to Firebase.");
+        }
+
+    } catch (error) {
+
+        if (isCurrent(current)) {
+            console.error(error);
+            toast(error.message, 1);
+        }
+
+    } finally {
+
+        current.busy = false;
+
+        if (isCurrent(current) && parse().p === "settings") {
+            render();
+        }
+    }
+};
 
     V.settings = function () {
 
@@ -331,7 +707,12 @@
                                                 : `
                                                     <input
                                                         type="checkbox"
-                                                        disabled
+                                                        data-chg="cloudWf"
+                                                        data-kind="transitions"
+                                                        data-key="${esc(from)}"
+                                                        data-value="${esc(to)}"
+                                                        ${can("settings","configure") && !current.busy &&
+                                                            current.workflowReady && liveTransitions[from]?.includes(to) ? "" : "disabled"}
                                                         ${
                                                             s.wf.transitions[from]
                                                                 ?.includes(to)
@@ -387,7 +768,12 @@
 
                                             <input
                                                 type="checkbox"
-                                                disabled
+                                                data-chg="cloudWf"
+                                                data-kind="roles"
+                                                data-key="${esc(status)}"
+                                                data-value="${esc(role.id)}"
+                                                ${can("settings","configure") && !current.busy &&
+                                                    current.workflowReady && liveRoles[status]?.includes(role.id) ? "" : "disabled"}
                                                 ${
                                                     s.wf.roles[status]
                                                         ?.includes(role.id)
@@ -409,22 +795,63 @@
             `;
 
             const closingContent = `
-                <div class="fg">
+    <form data-form="saveCloudClosingRules">
 
-                    ${readField(
-                        "Outcome verification required",
-                        s.requireVerify ? "Yes" : "No"
-                    )}
+        <div class="ferr"></div>
 
-                    ${readField(
-                        "All child tickets must be closed",
-                        s.requireChildren ? "Yes" : "No"
-                    )}
+        <fieldset
+            style="border:0;padding:0"
+            ${
+                can("settings", "configure") && !current.busy
+                ? ""
+                : "disabled"
+            }>
 
-                </div>
-            `;
+            <div class="fg">
+
+                <label class="fl">
+                    <span>Outcome verification required</span>
+
+                    <select class="in" name="requireVerify">
+
+                        <option value="true"
+                            ${s.requireVerify ? "selected" : ""}>
+                            Yes
+                        </option>
+
+                        <option value="false"
+                            ${!s.requireVerify ? "selected" : ""}>
+                            No
+                        </option>
+
+                    </select>
+                </label>
+
+                ${readField(
+                    "All child tickets must be closed",
+                    s.requireChildren ? "Yes" : "No"
+                )}
+
+            </div>
+
+            <button
+                class="btn p"
+                style="margin-top:16px"
+                type="submit">
+                Save changes
+            </button>
+
+        </fieldset>
+
+    </form>
+`;
 
             return heading + tabBar + `
+                <div class="row wrap" style="margin-bottom:12px">
+                    <span class="mut sm">Supported ticket transitions can be customized.</span>
+                    ${!current.workflowReady && can("settings","configure") && !current.busy
+                        ? btn("Initialize workflow","syncCloudWorkflow",{},"p") : ""}
+                </div>
                 <div class="grid">
 
                     ${card(

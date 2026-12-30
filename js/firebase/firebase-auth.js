@@ -70,7 +70,33 @@ window.OrionFirebaseAuth = (() => {
             throw new Error("User profile is incomplete.");
         }
 
+        const roleSnapshot = await db.collection("roles")
+            .doc(profile.roleId).get({ source: "server" });
+
+        const roleConfig = roleSnapshot.data();
+
+        if (!roleSnapshot.exists || roleConfig.id !== profile.roleId ||
+            !roleConfig.perms || typeof roleConfig.perms !== "object" ||
+            auth.currentUser?.uid !== user.uid) {
+            throw new Error("Role configuration unavailable.");
+        }
+
+        const staffSnapshot = await db.collection("staff").get({source:"server"});
+        const staffDirectory = staffSnapshot.docs.map(doc => {
+            const d = doc.data();
+            return {id:doc.id,name:d.name,roleId:d.roleId,active:d.active,
+                teams:d.teams||[],depts:d.depts||[],channels:d.channels||[],cap:d.cap||5};
+        });
+        const own = staffDirectory.find(s => s.id === profile.legacyId);
+        if (!own || own.active !== true || own.roleId !== profile.roleId ||
+            auth.currentUser?.uid !== user.uid) {
+            throw new Error("Active staff mapping unavailable.");
+        }
+        const catalog=await window.OrionCloudCatalog.fetchOperational();
+        if(auth.currentUser?.uid!==user.uid)throw Error("Session changed.");
         return {
+            catalog,staffDirectory,cap:own.cap,channels:own.channels,
+            roleConfig,
             uid: user.uid,
             legacyId: profile.legacyId,
             name: profile.name,

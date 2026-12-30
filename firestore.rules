@@ -35,6 +35,12 @@ service cloud.firestore {
     // 2. DATA VALIDATION
     // ==================================================
 
+    function hasRolePermission(moduleId, actionId) {
+      let roleId = customerProfile().roleId;
+      let role = get(/databases/$(database)/documents/roles/$(roleId)).data;
+      return actionId in role.perms.get(moduleId, []);
+    }
+
     function validDepartment(id) {
       let data = request.resource.data;
 
@@ -79,13 +85,73 @@ service cloud.firestore {
     // 3. USERS
     // ==================================================
 
+    function userAdmin(action) {
+      return isMigrationAdmin() && hasRolePermission('users', action);
+    }
+    function managedRole(role) {
+      return role in ['agent','backroom','supervisor'];
+    }
+    function validStaffRecord(d, id) {
+      return d.keys().hasAll(['id','name','roleId','active','teams','depts','channels','cap'])
+        && d.keys().hasOnly(['id','name','roleId','active','teams','depts','channels','cap'])
+        && d.id == id && d.name is string && d.name.size() > 0 && d.name.size() <= 120
+        && managedRole(d.roleId) && d.active is bool
+        && d.teams is list && d.teams.size() <= 30
+        && d.depts is list && d.depts.size() <= 30
+        && d.channels is list && d.channels.size() <= 30
+        && d.cap is int && d.cap >= 1 && d.cap <= 50;
+    }
+    function validManagedProfile(p) {
+      return p.keys().hasAll(['legacyId','name','email','roleId','active','teams','depts'])
+        && p.keys().hasOnly(['legacyId','name','email','roleId','active','teams','depts'])
+        && p.legacyId is string && p.legacyId.size() > 0
+        && p.email is string && p.email.size() > 3 && p.email.size() <= 254
+        && managedRole(p.roleId);
+    }
+    function sameStaffProfile(s,p,id) {
+      return s.id == id && p.legacyId == id && s.name == p.name
+        && s.roleId == p.roleId && s.active == p.active
+        && s.teams == p.teams && s.depts == p.depts;
+    }
+    function linkedProfileWrite(uid) {
+      let p = request.resource.data;
+      let s = getAfter(/databases/$(database)/documents/staff/$(p.legacyId)).data;
+      let l = getAfter(/databases/$(database)/documents/userLinks/$(p.legacyId)).data;
+      return validManagedProfile(p) && validStaffRecord(s,p.legacyId)
+        && l.uid == uid && sameStaffProfile(s,p,p.legacyId);
+    }
+    function linkedStaffWrite(id) {
+      let d = request.resource.data;
+      let l = getAfter(/databases/$(database)/documents/userLinks/$(id)).data;
+      let p = getAfter(/databases/$(database)/documents/users/$(l.uid)).data;
+      return validStaffRecord(d,id) && validManagedProfile(p) && sameStaffProfile(d,p,id);
+    }
+    function assignmentUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['roleId','teams','depts','channels']);
+    }
     match /users/{userId} {
-
-      allow get: if isOwner(userId);
-
-      allow list: if false;
-
-      allow create, update, delete: if false;
+      allow get: if isOwner(userId) || userAdmin('view');
+      allow list: if userAdmin('view');
+      allow create: if userAdmin('create') && userAdmin('assign')
+        && userId != request.auth.uid && linkedProfileWrite(userId);
+      allow update: if userAdmin('edit') && userId != request.auth.uid
+        && managedRole(resource.data.roleId)
+        && request.resource.data.legacyId == resource.data.legacyId
+        && request.resource.data.email == resource.data.email
+        && (assignmentUnchanged() || userAdmin('assign'))
+        && linkedProfileWrite(userId);
+      allow delete: if false;
+    }
+    match /userLinks/{staffId} {
+      allow read: if userAdmin('view');
+      allow create: if (userAdmin('create') || userAdmin('edit'))
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid is string
+        && request.resource.data.uid != request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.resource.data.uid)).data.legacyId == staffId
+        && managedRole(getAfter(/databases/$(database)/documents/users/$(request.resource.data.uid)).data.roleId);
+      allow update, delete: if false;
     }
 
     // ==================================================
@@ -93,16 +159,15 @@ service cloud.firestore {
     // ==================================================
 
     match /staff/{staffId} {
-
-      allow read: if isMigrationAdmin();
-
-      // Supervisor can verify an active agent in their own team by staff ID.
-      allow get: if customerRole(['supervisor'])
-        && resource.data.active == true
-        && resource.data.roleId == 'agent'
-        && resource.data.teams.hasAny(customerProfile().teams);
-
-      allow create, update, delete: if false;
+      // Operational directory: contains no email, authentication UID or credentials.
+      allow read: if isMigrationAdmin() || customerRole(['agent','backroom','supervisor']);
+      allow create: if userAdmin('create') && userAdmin('assign') && linkedStaffWrite(staffId);
+      allow update: if managedRole(resource.data.roleId)
+        && ((userAdmin('edit') && (assignmentUnchanged() || userAdmin('assign')))
+          || (userAdmin('create') && userAdmin('assign') && resource.data.active == false
+            && !exists(/databases/$(database)/documents/userLinks/$(staffId))))
+        && linkedStaffWrite(staffId);
+      allow delete: if false;
     }
 
     // ==================================================
@@ -111,23 +176,127 @@ service cloud.firestore {
 
     match /roles/{roleId} {
 
-      allow read: if isMigrationAdmin();
+  function validActions(actions) {
+    return actions is list
+      && actions.hasOnly([
+        'access', 'view', 'create', 'edit',
+        'delete', 'assign', 'transfer',
+        'approve', 'export', 'configure'
+      ]);
+  }
 
-      allow create, update, delete: if false;
-    }
+  function validPermissions(p) {
+    return p is map
+      && p.keys().hasOnly([
+        'dashboard', 'inbox', 'tasks', 'tickets',
+        'customers', 'journey', 'contacts', 'chat',
+        'monitoring', 'qa', 'approvals', 'recordings',
+        'reports', 'interlog', 'ticketlog', 'activity',
+        'users', 'roles', 'departments', 'channels',
+        'master', 'general', 'service', 'settings',
+        'security', 'api', 'sysmon', 'audit',
+        'conversation'
+      ])
+      && validActions(p.get('dashboard', []))
+      && validActions(p.get('inbox', []))
+      && validActions(p.get('tasks', []))
+      && validActions(p.get('tickets', []))
+      && validActions(p.get('customers', []))
+      && validActions(p.get('journey', []))
+      && validActions(p.get('contacts', []))
+      && validActions(p.get('chat', []))
+      && validActions(p.get('monitoring', []))
+      && validActions(p.get('qa', []))
+      && validActions(p.get('approvals', []))
+      && validActions(p.get('recordings', []))
+      && validActions(p.get('reports', []))
+      && validActions(p.get('interlog', []))
+      && validActions(p.get('ticketlog', []))
+      && validActions(p.get('activity', []))
+      && validActions(p.get('users', []))
+      && validActions(p.get('roles', []))
+      && validActions(p.get('departments', []))
+      && validActions(p.get('channels', []))
+      && validActions(p.get('master', []))
+      && validActions(p.get('general', []))
+      && validActions(p.get('service', []))
+      && validActions(p.get('settings', []))
+      && validActions(p.get('security', []))
+      && validActions(p.get('api', []))
+      && validActions(p.get('sysmon', []))
+      && validActions(p.get('audit', []))
+      && validActions(p.get('conversation', []));
+  }
+
+  function validScope(s) {
+    return s is map
+      && s.keys().hasAll([
+        'interactions', 'tickets', 'tasks'
+      ])
+      && s.keys().hasOnly([
+        'interactions', 'tickets', 'tasks'
+      ])
+      && s.interactions in [
+        'none', 'own', 'team', 'all'
+      ]
+      && s.tickets in [
+        'none', 'own', 'team', 'dept', 'all'
+      ]
+      && s.tasks in [
+        'own', 'team', 'all'
+      ];
+  }
+
+  function validFields(f) {
+    return f is map
+      && f.keys().hasAll([
+        'phone', 'email', 'address'
+      ])
+      && f.keys().hasOnly([
+        'phone', 'email', 'address'
+      ])
+      && f.phone in ['full', 'mask', 'hide']
+      && f.email in ['full', 'mask', 'hide']
+      && f.address in ['full', 'mask', 'hide'];
+  }
+
+  allow read: if isMigrationAdmin();
+  allow get: if isSignedIn()
+    && customerProfile().active == true
+    && customerProfile().roleId == roleId;
+
+  allow update: if isMigrationAdmin()
+    && request.resource.data.id == roleId
+    && request.resource.data
+      .diff(resource.data)
+      .affectedKeys()
+      .hasOnly(['perms', 'scope', 'fields'])
+    && validPermissions(request.resource.data.perms)
+    && validScope(request.resource.data.scope)
+    && validFields(request.resource.data.fields)
+    && (
+      roleId != 'admin'
+      || request.resource.data.perms.roles
+        == resource.data.perms.roles
+    );
+
+  allow create, delete: if false;
+}
 
     // ==================================================
     // 6. DEPARTMENTS
     // ==================================================
 
     match /departments/{departmentId} {
+      allow read: if customerRole(['backroom','supervisor'])
+        && hasRolePermission('tickets','transfer');
 
-      allow read: if isMigrationAdmin();
+      allow read: if isMigrationAdmin() || customerRole(['agent','backroom','supervisor']);
 
-      allow create: if isMigrationAdmin()
+      allow create: if isMigrationAdmin() && hasRolePermission('departments','create')
         && validDepartment(departmentId);
 
-      allow update: if isMigrationAdmin()
+      allow update: if isMigrationAdmin() && hasRolePermission('departments','edit')
         && validDepartment(departmentId)
         && request.resource.data
           .diff(resource.data)
@@ -143,9 +312,9 @@ service cloud.firestore {
 
     match /teams/{teamId} {
 
-      allow read: if isMigrationAdmin();
+      allow read: if isMigrationAdmin() || customerRole(['agent','backroom','supervisor']);
 
-      allow create: if isMigrationAdmin()
+      allow create: if isMigrationAdmin() && hasRolePermission('departments','create')
         && validTeam(teamId)
         && (
           request.resource.data.leadId == ''
@@ -154,7 +323,7 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isMigrationAdmin()
+      allow update: if isMigrationAdmin() && hasRolePermission('departments','edit')
         && validTeam(teamId)
         && request.resource.data
           .diff(resource.data)
@@ -175,11 +344,57 @@ service cloud.firestore {
     // 8. CHANNELS
     // ==================================================
 
+    function catalogAdmin(moduleId, actionId) {
+      return isMigrationAdmin() && hasRolePermission(moduleId, actionId);
+    }
+    function catalogReader() {
+      return isMigrationAdmin() || customerRole(['agent','backroom','supervisor']);
+    }
+    function catalogName(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 120;
+    }
+    function validChannelFields(d) {
+      return catalogName(d) && d.enabled is bool && d.slaSec is int
+        && d.slaSec > 0 && d.slaSec <= 31536000
+        && d.kind is string && d.kind.size() <= 40
+        && d.get('account','') is string && d.get('account','').size() <= 120;
+    }
     match /channels/{channelId} {
-
-      allow read: if isMigrationAdmin();
-
-      allow create, update, delete: if false;
+      allow read: if catalogReader();
+      allow create: if catalogAdmin('channels','create')
+        && request.resource.data.keys().hasAll(['id','name','kind','enabled','slaSec','icon','account'])
+        && request.resource.data.keys().hasOnly(['id','name','kind','enabled','slaSec','icon','account'])
+        && request.resource.data.id == channelId
+        && request.resource.data.kind == 'custom'
+        && request.resource.data.icon == 'plug'
+        && validChannelFields(request.resource.data);
+      allow update: if catalogAdmin('channels','configure')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','enabled','slaSec','account'])
+        && validChannelFields(request.resource.data);
+      allow update: if catalogAdmin('service','configure')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['slaSec'])
+        && request.resource.data.slaSec is int
+        && request.resource.data.slaSec > 0 && request.resource.data.slaSec <= 31536000;
+      allow delete: if false;
+    }
+    function validCategory(d) {
+      return catalogName(d) && d.subs is list && d.subs.size() <= 40;
+    }
+    function validTemplate(d) {
+      return catalogName(d) && d.text is string && d.text.size() > 0 && d.text.size() <= 5000;
+    }
+    function validQa(d) {
+      return catalogName(d) && d.weight is int && d.weight >= 1 && d.weight <= 100;
+    }
+    function categorySelected(d) {
+      return d.categoryId is string && d.categoryId.size() <= 150
+        && get(/databases/$(database)/documents/categories/$(d.categoryId)).data.name == d.category;
+    }
+    function channelAvailable(d) {
+      let c = get(/databases/$(database)/documents/channels/$(d.channel)).data;
+      let s = get(/databases/$(database)/documents/staff/$(customerProfile().legacyId)).data;
+      return c.enabled == true && c.kind != 'voice' && d.channel != 'voice'
+        && (s.channels.size() == 0 || d.channel in s.channels);
     }
 
     // ==================================================
@@ -187,10 +402,16 @@ service cloud.firestore {
     // ==================================================
 
     match /categories/{categoryId} {
-
-      allow read: if isMigrationAdmin();
-
-      allow create, update, delete: if false;
+      allow read: if catalogReader();
+      allow create: if catalogAdmin('master','create')
+        && request.resource.data.keys().hasAll(['id', 'name', 'subs'])
+        && request.resource.data.keys().hasOnly(['id', 'name', 'subs'])
+        && request.resource.data.id == categoryId
+        && validCategory(request.resource.data);
+      allow update: if catalogAdmin('master','edit')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'subs'])
+        && validCategory(request.resource.data);
+      allow delete: if catalogAdmin('master','delete');
     }
 
     // ==================================================
@@ -198,10 +419,16 @@ service cloud.firestore {
     // ==================================================
 
     match /qaCriteria/{criteriaId} {
-
-      allow read: if isMigrationAdmin();
-
-      allow create, update, delete: if false;
+      allow read: if catalogReader();
+      allow create: if catalogAdmin('master','create')
+        && request.resource.data.keys().hasAll(['id', 'name', 'weight'])
+        && request.resource.data.keys().hasOnly(['id', 'name', 'weight'])
+        && request.resource.data.id == criteriaId
+        && validQa(request.resource.data);
+      allow update: if catalogAdmin('master','edit')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'weight'])
+        && validQa(request.resource.data);
+      allow delete: if catalogAdmin('master','delete');
     }
 
     // ==================================================
@@ -209,22 +436,176 @@ service cloud.firestore {
     // ==================================================
 
     match /templates/{templateId} {
-
-      allow read: if isMigrationAdmin();
-
-      allow create, update, delete: if false;
+      allow read: if catalogReader();
+      allow create: if catalogAdmin('master','create')
+        && request.resource.data.keys().hasAll(['id', 'name', 'text'])
+        && request.resource.data.keys().hasOnly(['id', 'name', 'text'])
+        && request.resource.data.id == templateId
+        && validTemplate(request.resource.data);
+      allow update: if catalogAdmin('master','edit')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'text'])
+        && validTemplate(request.resource.data);
+      allow delete: if catalogAdmin('master','delete');
     }
 
     // ==================================================
     // 12. SETTINGS
     // ==================================================
 
-    match /settings/{settingsId} {
+match /settings/{settingsId} {
 
-      allow read: if isMigrationAdmin();
+  allow get: if settingsId in ['tags','aux'] && catalogReader();
+  allow update: if settingsId in ['tags','aux'] && catalogAdmin('master','configure')
+    && ((request.resource.data.values.size() > resource.data.values.size() && catalogAdmin('master','create'))
+      || (request.resource.data.values.size() == resource.data.values.size() && catalogAdmin('master','edit'))
+      || (request.resource.data.values.size() < resource.data.values.size() && catalogAdmin('master','delete')))
+    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['values'])
+    && request.resource.data.values is list
+    && request.resource.data.values.size() >= 1
+    && request.resource.data.values.size() <= 100
+    && request.resource.data.values.toSet().size() == request.resource.data.values.size()
+    && (settingsId != 'aux' || request.resource.data.values.hasAll(['Available','Offline']));
+  function onlyToggle(before, after, options) {
+    return after is list
+      && after.removeAll(options) == before.removeAll(options)
+      && after.size() == after.toSet().size();
+  }
 
-      allow create, update, delete: if false;
-    }
+  function validWorkflowChange() {
+    let old = resource.data.wf;
+    let w = request.resource.data.wf;
+    return w is map && w.keys().hasAll(['transitions','roles'])
+      && w.keys().hasOnly(['transitions','roles'])
+      && w.transitions.keys().hasAll(['Open','Assigned','On Progress','Pending','Escalated','Resolved','Closed','Reopened'])
+      && w.transitions.keys().hasOnly(['Open','Assigned','On Progress','Pending','Escalated','Resolved','Closed','Reopened'])
+      && w.roles.keys().hasAll(['Assigned','On Progress','Pending','Escalated','Resolved','Closed','Reopened'])
+      && w.roles.keys().hasOnly(['Assigned','On Progress','Pending','Escalated','Resolved','Closed','Reopened'])
+      && onlyToggle(old.transitions['Open'], w.transitions['Open'], ['Assigned','On Progress','Escalated'])
+      && onlyToggle(old.transitions['Assigned'], w.transitions['Assigned'], ['On Progress','Pending','Escalated'])
+      && onlyToggle(old.transitions['On Progress'], w.transitions['On Progress'], ['Pending','Escalated','Resolved'])
+      && onlyToggle(old.transitions['Pending'], w.transitions['Pending'], ['On Progress','Escalated','Resolved'])
+      && onlyToggle(old.transitions['Escalated'], w.transitions['Escalated'], ['Assigned','On Progress'])
+      && onlyToggle(old.transitions['Resolved'], w.transitions['Resolved'], ['Closed','Reopened'])
+      && onlyToggle(old.transitions['Closed'], w.transitions['Closed'], ['Reopened'])
+      && onlyToggle(old.transitions['Reopened'], w.transitions['Reopened'], ['Assigned','On Progress'])
+      && onlyToggle(old.roles['Assigned'], w.roles['Assigned'], ['backroom','supervisor'])
+      && onlyToggle(old.roles['On Progress'], w.roles['On Progress'], ['backroom'])
+      && onlyToggle(old.roles['Pending'], w.roles['Pending'], ['backroom'])
+      && onlyToggle(old.roles['Escalated'], w.roles['Escalated'], ['backroom','supervisor'])
+      && onlyToggle(old.roles['Resolved'], w.roles['Resolved'], ['backroom'])
+      && onlyToggle(old.roles['Closed'], w.roles['Closed'], ['backroom','supervisor'])
+      && onlyToggle(old.roles['Reopened'], w.roles['Reopened'], ['supervisor']);
+  }
+
+  allow get: if settingsId == 'ticketTransitions'
+    && customerRole(['agent','backroom','supervisor']);
+
+  allow update: if isMigrationAdmin()
+    && hasRolePermission('settings','configure')
+    && settingsId == 'system'
+    && request.resource.data.diff(resource.data)
+      .affectedKeys().hasOnly(['wf'])
+
+    && validWorkflowChange()
+
+    && request.resource.data.wf == getAfter(
+      /databases/$(database)/documents/settings/ticketTransitions
+    ).data.wf;
+
+  allow create, update: if isMigrationAdmin()
+    && hasRolePermission('settings','configure')
+    && settingsId == 'ticketTransitions'
+    && request.resource.data.keys().hasOnly(['wf'])
+
+    && request.resource.data.wf == getAfter(
+      /databases/$(database)/documents/settings/system
+    ).data.wf;
+
+  function validHours(s) {
+    return s is map
+      && s.keys().hasAll([
+        'Low', 'Medium', 'High', 'Urgent'
+      ])
+      && s.keys().hasOnly([
+        'Low', 'Medium', 'High', 'Urgent'
+      ])
+      && s.Low is int
+      && s.Medium is int
+      && s.High is int
+      && s.Urgent is int
+      && s.Low > 0 && s.Low <= 8760
+      && s.Medium > 0 && s.Medium <= 8760
+      && s.High > 0 && s.High <= 8760
+      && s.Urgent > 0 && s.Urgent <= 8760;
+  }
+
+  allow read: if isMigrationAdmin();
+
+  allow get: if settingsId == 'ticketSla'
+    && customerRole(['agent']);
+
+  allow update: if isMigrationAdmin()
+    && settingsId == 'system'
+    && request.resource.data
+      .diff(resource.data)
+      .affectedKeys()
+      .hasOnly([
+        'slaHours', 'autoRoute', 'routing'
+      ])
+    && validHours(request.resource.data.slaHours)
+    && request.resource.data.autoRoute is bool
+    && request.resource.data.routing in [
+      'Least busy', 'Round robin'
+    ]
+    && getAfter(
+      /databases/$(database)/documents/settings/ticketSla
+    ).data.slaHours == request.resource.data.slaHours;
+
+  allow create, update: if isMigrationAdmin()
+    && settingsId == 'ticketSla'
+    && request.resource.data.keys().hasAll([
+      'slaHours'
+    ])
+    && request.resource.data.keys().hasOnly([
+      'slaHours'
+    ])
+    && validHours(request.resource.data.slaHours)
+    && request.resource.data.slaHours == getAfter(
+      /databases/$(database)/documents/settings/system
+    ).data.slaHours;
+
+    allow get: if settingsId == 'ticketWorkflow'
+  && customerRole([
+    'agent', 'backroom', 'supervisor'
+  ]);
+
+allow update: if isMigrationAdmin()
+  && settingsId == 'system'
+  && request.resource.data
+    .diff(resource.data)
+    .affectedKeys()
+    .hasOnly(['requireVerify'])
+  && request.resource.data.requireVerify is bool
+  && getAfter(
+    /databases/$(database)/documents/settings/ticketWorkflow
+  ).data.requireVerify
+    == request.resource.data.requireVerify;
+
+allow create, update: if isMigrationAdmin()
+  && settingsId == 'ticketWorkflow'
+  && request.resource.data.keys().hasAll([
+    'requireVerify'
+  ])
+  && request.resource.data.keys().hasOnly([
+    'requireVerify'
+  ])
+  && request.resource.data.requireVerify is bool
+  && request.resource.data.requireVerify == getAfter(
+    /databases/$(database)/documents/settings/system
+  ).data.requireVerify;
+
+  allow delete: if false;
+}
 
     // ==================================================
     // 13. DEFAULT DENY
@@ -266,7 +647,7 @@ match /tickets/{ticketId} {
 
     let fields = [
       'id', 'subject', 'desc', 'customerId',
-      'interactionId', 'category', 'sub',
+      'interactionId', 'category', 'categoryId', 'sub',
       'priority', 'status', 'deptId',
       'assigneeId', 'createdBy', 'createdAt',
       'dueAt', 'resolution', 'verified',
@@ -274,12 +655,9 @@ match /tickets/{ticketId} {
       'history', 'escalations'
     ];
 
-    let sla = {
-      'Low': 96,
-      'Medium': 48,
-      'High': 24,
-      'Urgent': 8
-    };
+    let sla = get(
+  /databases/$(database)/documents/settings/system
+).data.slaHours;
 
     return d.keys().hasAll(fields)
       && d.keys().hasOnly(fields)
@@ -301,16 +679,14 @@ match /tickets/{ticketId} {
         /databases/$(database)/documents/customers/$(d.customerId)
       )
 
-      && d.category in [
-        'Delivery', 'Billing', 'Product',
-        'Returns', 'Account', 'General'
-      ]
+      && categorySelected(d)
 
       && d.priority in [
         'Low', 'Medium', 'High', 'Urgent'
       ]
 
-      && d.deptId in ['logistics', 'returns']
+      && d.deptId is string
+      && exists(/databases/$(database)/documents/departments/$(d.deptId))
 
       && d.status == 'Open'
 
@@ -357,11 +733,13 @@ match /tickets/{ticketId} {
 
   // Agent dapat membuat tiket
   allow create: if isActiveTicketUser()
+    && hasRolePermission("tickets", "create")
     && ticketUser().roleId == 'agent'
     && validNewTicket();
 
   // Pembacaan tiket berdasarkan role
   allow read: if isActiveTicketUser()
+    && hasRolePermission("tickets", "view")
     && (
       (
         ticketUser().roleId == 'agent'
@@ -400,6 +778,16 @@ function validStatusHistory(action, detail) {
     }]);
 }
 
+function configuredTransition(from, to) {
+
+  let wf = get(
+    /databases/$(database)/documents/settings/system
+  ).data.wf;
+
+  return to in wf.transitions[from]
+    && ticketUser().roleId in wf.roles[to];
+}
+
 // Open -> On Progress
 function validStartTicket() {
 
@@ -407,11 +795,10 @@ function validStartTicket() {
 
   let d = request.resource.data;
 
-  return old.status == 'Open'
-
-    && old.assigneeId == null
-
+  return old.status in ['Open','Assigned','Pending','Escalated','Reopened']
+    && (old.assigneeId == null || old.assigneeId == ticketUser().legacyId)
     && d.status == 'On Progress'
+    && configuredTransition(old.status,d.status)
 
     && d.assigneeId == ticketUser().legacyId
 
@@ -423,7 +810,7 @@ function validStartTicket() {
 
     && validStatusHistory(
       'Status',
-      'Open to On Progress'
+      old.status + ' to On Progress'
     );
 }
 
@@ -434,11 +821,10 @@ function validResolveTicket() {
 
   let d = request.resource.data;
 
-  return old.status == 'On Progress'
-
+  return old.status in ['On Progress','Pending']
     && old.assigneeId == ticketUser().legacyId
-
     && d.status == 'Resolved'
+    && configuredTransition(old.status,d.status)
 
     && d.resolution is string
 
@@ -463,7 +849,7 @@ function validResolveTicket() {
 
     && validStatusHistory(
       'Resolved',
-      'On Progress to Resolved'
+      old.status + ' to Resolved'
     );
 }
 
@@ -507,7 +893,12 @@ function validCloseTicket() {
 
   return old.status == 'Resolved'
 
-    && old.verified is map
+    && (
+  old.verified is map
+  || get(
+    /databases/$(database)/documents/settings/system
+  ).data.requireVerify == false
+)
 
     && old.resolution is string
 
@@ -516,6 +907,7 @@ function validCloseTicket() {
     && old.parentId == null
 
     && d.status == 'Closed'
+    && configuredTransition(old.status,d.status)
 
     && d.closedAt is int
 
@@ -534,6 +926,80 @@ function validCloseTicket() {
     );
 }
 
+function validAssignment() {
+  let old = resource.data;
+  let d = request.resource.data;
+  let a = get(/databases/$(database)/documents/staff/$(d.assigneeId)).data;
+  return old.status in ['Open','Escalated','Reopened']
+    && old.assigneeId == null
+    && d.status == 'Assigned'
+    && configuredTransition(old.status,d.status)
+    && a.active == true && a.roleId == 'backroom'
+    && old.deptId in a.depts
+    && d.diff(old).affectedKeys().hasOnly(['status','assigneeId','history'])
+    && validStatusHistory('Assigned','To ' + d.assigneeId);
+}
+
+function validPendingTicket() {
+  let old = resource.data;
+  let d = request.resource.data;
+  return old.status in ['Assigned','On Progress']
+    && old.assigneeId == ticketUser().legacyId
+    && d.status == 'Pending'
+    && configuredTransition(old.status,d.status)
+    && d.diff(old).affectedKeys().hasOnly(['status','history'])
+    && validStatusHistory('Status',old.status + ' to Pending');
+}
+
+function validEscalation() {
+  let old = resource.data;
+  let d = request.resource.data;
+  let last = d.escalations[d.escalations.size()-1];
+  return old.status in ['Open','Assigned','On Progress','Pending']
+    && (ticketUser().roleId == 'supervisor' || old.assigneeId == null
+      || old.assigneeId == ticketUser().legacyId)
+    && d.status == 'Escalated'
+    && configuredTransition(old.status,d.status)
+    && d.deptId is string && d.deptId != old.deptId
+    && exists(/databases/$(database)/documents/departments/$(d.deptId))
+    && d.assigneeId == null
+    && last.reason is string && last.reason.size() > 0 && last.reason.size() <= 1000
+    && last.at == d.history[d.history.size()-1].at
+    && d.escalations == old.escalations.concat([{
+      'from':old.deptId,'to':d.deptId,'by':ticketUser().legacyId,
+      'at':last.at,'reason':last.reason
+    }])
+    && d.diff(old).affectedKeys().hasOnly(['status','deptId','assigneeId','history','escalations'])
+    && validStatusHistory('Escalated',old.deptId + ' to ' + d.deptId + ': ' + last.reason);
+}
+
+function validReopenTicket() {
+  let old = resource.data;
+  let d = request.resource.data;
+  let entry = d.history[d.history.size()-1];
+  return old.status in ['Resolved','Closed']
+    && d.status == 'Reopened'
+    && configuredTransition(old.status,d.status)
+    && d.assigneeId == null && d.resolution == old.resolution
+    && d.verified == null && d.resolvedAt == null && d.closedAt == null
+    && entry.detail is string && entry.detail.size() > 0 && entry.detail.size() <= 1000
+    && d.diff(old).affectedKeys().hasOnly([
+      'status','assigneeId','verified','resolvedAt','closedAt','history'
+    ])
+    && validStatusHistory('Reopened',entry.detail);
+}
+
+// Additional operations, without relaxing existing ownership rules.
+allow update: if isActiveTicketUser() && hasRolePermission('tickets','edit')
+  && (ticketUser().roleId == 'supervisor' ||
+    (ticketUser().roleId == 'backroom' && resource.data.deptId in ticketUser().depts))
+  && (
+    (request.resource.data.status == 'Assigned' && hasRolePermission('tickets','assign') && validAssignment())
+    || (request.resource.data.status == 'Pending' && ticketUser().roleId == 'backroom' && validPendingTicket())
+    || (request.resource.data.status == 'Escalated' && hasRolePermission('tickets','transfer') && validEscalation())
+    || (request.resource.data.status == 'Reopened' && ticketUser().roleId == 'supervisor' && hasRolePermission('tickets','approve') && validReopenTicket())
+  );
+
 // Ticket workflow authorization
 allow update: if isActiveTicketUser()
 
@@ -546,8 +1012,8 @@ allow update: if isActiveTicketUser()
       && resource.data.deptId in ticketUser().depts
 
       && (
-        validStartTicket() ||
-        validResolveTicket()
+        hasRolePermission("tickets", "edit")
+        && (validStartTicket() || validResolveTicket())
       )
     )
 
@@ -569,6 +1035,10 @@ allow update: if isActiveTicketUser()
         ticketUser().roleId == 'supervisor'
       )
 
+      && (
+        (ticketUser().roleId == 'agent' && hasRolePermission("tickets", "edit"))
+        || (ticketUser().roleId == 'supervisor' && hasRolePermission("tickets", "approve"))
+      )
       && validVerifyTicket()
     )
 
@@ -592,6 +1062,7 @@ allow update: if isActiveTicketUser()
         ticketUser().roleId == 'supervisor'
       )
 
+      && hasRolePermission("tickets", "edit")
       && validCloseTicket()
     )
 
@@ -851,15 +1322,7 @@ match /interactions/{interactionId} {
         /databases/$(database)/documents/customers/$(d.customerId)
       )
 
-      && d.channel in [
-        'whatsapp',
-        'email',
-        'fbm',
-        'fbc',
-        'igdm',
-        'igc',
-        'web'
-      ]
+      && d.channel is string && channelAvailable(d)
 
       && d.subject is string
       && d.subject.size() > 0
@@ -987,14 +1450,7 @@ match /interactions/{interactionId} {
 
       && d.endedAt >= old.acceptedAt
 
-      && d.category in [
-        'Delivery',
-        'Billing',
-        'Product',
-        'Returns',
-        'Account',
-        'General'
-      ]
+      && categorySelected(d)
 
       && (
     d.disposition in [
@@ -1014,6 +1470,7 @@ match /interactions/{interactionId} {
         'status',
         'endedAt',
         'category',
+        'categoryId',
         'disposition'
       ]);
   }

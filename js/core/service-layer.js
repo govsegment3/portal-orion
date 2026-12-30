@@ -32,12 +32,26 @@ const me = () => {
         active: profile.active,
         teams: [...profile.teams],
         depts: [...profile.depts],
+        cap: profile.cap,
+        channels: [...profile.channels],
         overrides: {}
     });
 
     return u;
 };
-const roleOf=u=>get('roles',u.roleId)||{perms:{},scope:{},fields:{}};
+const roleOf = u => {
+    const empty = {perms:{},scope:{},fields:{}};
+    if (!u) return empty;
+    const base = ROLE_SEED.find(r => r.id === u.roleId);
+    const p = window.OrionFirebaseSession?.getProfile();
+    if (!p || p.legacyId !== u.id) return get('roles',u.roleId)||empty;
+    if (!base || p.roleId !== u.roleId || !p.roleConfig) return empty;
+    const perms = Object.fromEntries(Object.entries(base.perms).map(([m, actions]) => [
+        m, actions.filter(a => Array.isArray(p.roleConfig.perms[m]) &&
+            p.roleConfig.perms[m].includes(a))
+    ]));
+    return {...base, perms};
+};
 const can=(m,a='access',u=me())=>{if(!u||!u.active)return false;const o=u.overrides?.[m+'.'+a];return o?o==='allow':!!roleOf(u).perms[m]?.includes(a)};
 const scope=(k,u=me())=>roleOf(u).scope?.[k]||'own';
 const chOk=(ch,u)=>!u.channels?.length||u.channels.includes(ch);

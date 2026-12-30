@@ -126,11 +126,13 @@ window.OrionFirebaseInbox = (() => {
         if (
             !can('inbox', 'edit') ||
             !c.teams.length ||
-            !channels.includes(p.channel)
+            !p.channel || (me().channels?.length && !me().channels.includes(p.channel))
         ) {
             throw new Error('Invalid channel or team.');
         }
 
+        const ch=await c.db.collection('channels').doc(p.channel).get({source:'server'});
+        if(!ch.exists||ch.data().enabled!==true||ch.data().kind==='voice'||p.channel==='voice')throw Error('Channel unavailable.');
         const customers =
             await window.OrionFirebaseCustomers.list();
 
@@ -278,7 +280,7 @@ window.OrionFirebaseInbox = (() => {
 
                 } else if (
                     action === 'end' &&
-                    categories.includes(p.category) &&
+                    !!p.categoryId &&
                     outcomes.includes(p.disposition)
 
                     && (
@@ -287,10 +289,13 @@ window.OrionFirebaseInbox = (() => {
                     )
                 ) {
 
+                    const cat=await tr.get(c.db.collection('categories').doc(p.categoryId));
+                    if(!cat.exists)throw Error('Category unavailable.');
                     patch = {
                         status: 'ended',
                         endedAt: at,
-                        category: p.category,
+                        category: cat.data().name,
+                        categoryId: p.categoryId,
                         disposition: p.disposition
                     };
                 }
@@ -625,12 +630,15 @@ window.OrionFirebaseInboxView = (() => {
 
     // Simulate incoming interaction
 
-    ACT.simulate = () => {
+    ACT.simulate = async () => {
 
         const s = current();
 
         if (!s || s.status !== 'ready' || busy) return;
-
+        try{await window.OrionCloudCatalog.refreshOperational();}catch(e){toast(e.message,1);return;}
+        if(current()!==s)return;
+        const options=DB.channels.filter(c=>c.enabled&&c.kind!=='voice'&&c.id!=='voice'&&(!me().channels?.length||me().channels.includes(c.id))).map(c=>[c.id,c.name]);
+        if(!options.length){toast('No enabled channel assigned.',1);return;}
         formModal(
 
             'Simulate incoming test',
@@ -655,10 +663,8 @@ window.OrionFirebaseInboxView = (() => {
                     l: 'Channel',
                     n: 'channel',
                     t: 'select',
-                    o: api.channels.map(
-                        id => [id, chan(id).name]
-                    ),
-                    v: 'whatsapp'
+                    o: options,
+                    v: options[0][0]
                 },
 
                 {
@@ -793,7 +799,11 @@ window.OrionFirebaseInboxView = (() => {
 
     // End interaction
 
-    ACT.endM = d => formModal(
+    ACT.endM = async d => {
+        const s=current();
+        try{await window.OrionCloudCatalog.refreshOperational();}catch(e){toast(e.message,1);return;}
+        if(!s||current()!==s)return;
+        formModal(
 
         'End interaction',
 
@@ -803,11 +813,11 @@ window.OrionFirebaseInboxView = (() => {
 
             {
                 l: 'Category',
-                n: 'category',
+                n: 'categoryId',
                 t: 'select',
                 req: 1,
                 ph: 'Choose category',
-                o: api.categories
+                o: DB.categories.map(c=>[c.id,c.name])
             },
 
             {
@@ -827,6 +837,8 @@ window.OrionFirebaseInboxView = (() => {
         }
 
     );
+
+    };
 
     FORMS.firebaseInboxEnd = (p, d) => act(
 

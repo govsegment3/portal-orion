@@ -195,7 +195,21 @@ s.status = 'ready';
         opening=true;
         const k=key(), route=location.hash;
         try{
-            const customers=await service.list();
+            await window.OrionCloudCatalog.refreshOperational();
+            const [customers, slaSnapshot] = await Promise.all([
+    service.list(),
+
+    window.OrionFirebase.db
+        .collection("settings")
+        .doc("ticketSla")
+        .get({ source: "server" })
+]);
+
+if (!slaSnapshot.exists) {
+    throw new Error("Ticket SLA settings not found.");
+}
+
+const cloudSlaHours = slaSnapshot.data().slaHours;
             if(key()!==k||location.hash!==route)return;
             if(!customers.length){toast('Create a customer first.',1);return;}
             let interactions = [];
@@ -233,13 +247,17 @@ service.withRows(
 
     customers,
 
-    () => legacyNewTicket(d),
+    () => legacyNewTicket({
+        ...d,
+        cloudSlaHours
+    }),
 
     undefined,
 
     interactions
 
 );
+
         }catch(e){toast(e.message,1);}
         finally{opening=false;}
     };
